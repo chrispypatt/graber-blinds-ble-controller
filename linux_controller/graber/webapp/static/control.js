@@ -188,7 +188,7 @@ function groupCard(id, item) {
   card.className = "group-card";
   card.innerHTML = `
     <h3>${escapeHtml(item.name || id)}</h3>
-    <p>${item.members?.length || 0} shades · ${escapeHtml(item.mode || "best effort").replace("_", " ")}</p>
+    <p>${item.members?.length || 0} blinds · ${escapeHtml(item.mode || "best effort").replace("_", " ")}</p>
     <div class="quick-actions">
       ${button("Open", "open", id, "secondary", "group")}
       ${button("Stop", "stop", id, "stop", "group")}
@@ -274,6 +274,7 @@ function batteryLabel(item) {
 function blindCard(id, item) {
   const card = document.createElement("article");
   card.className = "blind-card";
+  card.dataset.blind = id;
   const positionText =
     item.bottom == null
       ? "Position unknown"
@@ -313,7 +314,7 @@ function blindCard(id, item) {
     <div class="blind-top">
       <div>
         <h3>${escapeHtml(item.name || id)}</h3>
-        <p class="card-meta">${item.dual_rail ? "TDBU shade" : "Single-rail shade"} · Battery
+        <p class="card-meta">${item.dual_rail ? "TDBU blind" : "Single-rail blind"} · Battery
           <span title="Battery requires a Bluetooth connection">${escapeHtml(batteryLabel(item))}</span>
         </p>
       </div>
@@ -370,6 +371,22 @@ function blindCard(id, item) {
   return card;
 }
 
+function gridFocus(grid) {
+  const active = document.activeElement;
+  if (!grid.contains(active)) return null;
+  const candidateSelector = "[data-command], [data-rail-select], summary";
+  const { command, target, targetType } = active.dataset;
+  const blind = active.closest(".blind-card")?.dataset.blind;
+  return () => {
+    const replacement = [...grid.querySelectorAll(candidateSelector)].find((node) =>
+      node.tagName === active.tagName && node.dataset.command === command &&
+      node.dataset.target === target && node.dataset.targetType === targetType &&
+      node.closest(".blind-card")?.dataset.blind === blind
+    );
+    replacement?.focus({ preventScroll: true });
+  };
+}
+
 function render() {
   const blinds = Object.entries(state.blinds || {}),
     groups = Object.entries(state.groups || {}),
@@ -377,12 +394,14 @@ function render() {
   $("#controllerStatus").className = "status-pill online";
   $("#controllerStatus").innerHTML = "<i></i>Online";
   $("#dashboardSummary").textContent =
-    `${blinds.length} shades · ${groups.length} groups`;
+    `${blinds.length} blinds · ${groups.length} groups`;
   $("#controlNotice").classList.toggle("is-hidden", state._web.live_controls);
   $("#groupSection").classList.toggle("is-hidden", groups.length === 0);
   const groupGrid = $("#groupGrid");
+  const restoreGroupFocus = gridFocus(groupGrid);
   groupGrid.innerHTML = "";
   groups.forEach(([id, item]) => groupGrid.append(groupCard(id, item)));
+  restoreGroupFocus?.();
   renderBlinds();
   const adapterGrid = $("#adapterGrid");
   adapterGrid.innerHTML = "";
@@ -404,6 +423,7 @@ function render() {
 function renderBlinds() {
   const query = $("#blindSearch").value.trim().toLowerCase(),
     grid = $("#blindGrid");
+  const restoreBlindFocus = gridFocus(grid);
   grid.innerHTML = "";
   Object.entries(state.blinds || {})
     .filter(
@@ -411,13 +431,15 @@ function renderBlinds() {
         !query || `${id} ${item.name}`.toLowerCase().includes(query),
     )
     .forEach(([id, item]) => grid.append(blindCard(id, item)));
+  restoreBlindFocus?.();
 }
 
 async function refresh() {
   if (document.activeElement?.type === "range") return;
   try {
     state = await getState();
-    render();
+    // Focus may have moved to a slider while the request was in flight.
+    if (document.activeElement?.type !== "range") render();
   } catch (error) {
     $("#controllerStatus").className = "status-pill error";
     $("#controllerStatus").innerHTML = "<i></i>Controller unavailable";
@@ -434,11 +456,11 @@ function openAccount() {
   $("#ownerAccountForm").reset();
   $("#passwordForm").classList.toggle("is-hidden", recovery);
   $("#ownerAccountForm").classList.toggle("is-hidden", !recovery);
-  $("#accountModal").classList.remove("is-hidden");
+  $("#accountModal").showModal();
   $(recovery ? "#ownerUsername" : "#currentPassword").focus();
 }
 function closeAccount() {
-  $("#accountModal").classList.add("is-hidden");
+  $("#accountModal").close();
 }
 async function editSetup() {
   const button = $("#setupButton");
