@@ -10,22 +10,29 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from .passwords import AuthRole
 from .storage import read_auth_text, write_auth_text
 
 
 @dataclass(frozen=True)
 class Session:
     username: str
-    role: str
-    csrf_token: str
+    role: AuthRole
+    csrf_token: str = field(repr=False)
     expires_at: float
     setup_required: bool = False
     credential_generation: int = 0
     credential_revision: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionGrant:
+    token: str = field(repr=False)
+    session: Session
 
 
 class SessionStore:
@@ -55,10 +62,11 @@ class SessionStore:
                 return
             now = self._clock()
             for key, raw in stored["sessions"].items():
-                session = replace(Session(**raw), credential_generation=0)
+                if raw["role"] not in (AuthRole.OWNER, AuthRole.RECOVERY):
+                    continue
+                session = replace(Session(**{**raw, "role": AuthRole(raw["role"])}), credential_generation=0)
                 if (re.fullmatch(r"[a-f0-9]{64}", key)
                         and isinstance(session.username, str)
-                        and session.role in ("owner", "recovery")
                         and isinstance(session.csrf_token, str)
                         and isinstance(session.setup_required, bool)
                         and isinstance(session.credential_revision, str)
@@ -86,10 +94,10 @@ class SessionStore:
         while len(self._sessions) > self.maximum:
             self._sessions.popitem(last=False)
 
-    def create(self, username: str, *, role: str = "owner",
+    def create(self, username: str, *, role: AuthRole = AuthRole.OWNER,
                setup_required: bool = False,
                credential_generation: int = 0,
-               credential_revision: str | None = None) -> tuple[str, Session]:
+               credential_revision: str | None = None) -> SessionGrant:
         with self._lock:
             self._prune()
             token = secrets.token_urlsafe(32)
@@ -100,7 +108,7 @@ class SessionStore:
             self._sessions[self._key(token)] = session
             self._prune()
             self._save()
-            return token, session
+            return SessionGrant(token, session)
 
     def get(self, token: str | None) -> Session | None:
         if not token:
