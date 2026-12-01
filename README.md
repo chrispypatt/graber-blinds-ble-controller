@@ -1,10 +1,10 @@
 # Graber BLE controller for Raspberry Pi 5
 
-Local, battery-conscious control of Graber RRBZ motorized shades from Raspberry
+Local, battery-conscious control of Graber RRBZ motorized blinds from Raspberry
 Pi OS Lite using Linux BlueZ, Python asyncio, Bleak, one or more independently
 managed USB Bluetooth adapters, MQTT Discovery, and a LAN-restricted web
 interface.
-Adapter count, shade inventory, rooms, and groups are deployment configuration;
+Adapter count, blind inventory, rooms, and groups are deployment configuration;
 the controller does not assume a particular household layout.
 
 This branch is the Raspberry Pi implementation. The former ESP32/ESPHome
@@ -21,7 +21,7 @@ No real motor address, access code, password, or Home Assistant identity belongs
 in this repository. The installer stores salted password hashes for a permanent
 recovery administrator and a separate everyday account; the internal controller
 token is never sent to the browser. Automated tests never require Bluetooth
-hardware or move a shade.
+hardware or move a blind.
 
 ## Start here
 
@@ -40,7 +40,7 @@ see the [controller architecture](docs/ARCHITECTURE.md).
 
 Install the service, retrieve the private recovery key, and open the web wizard.
 The first administrator login creates a separate everyday account. The wizard
-then scans, identifies, names, groups, and saves shades before switching the same
+then scans, identifies, names, groups, and saves blinds before switching the same
 address to the control page. See the [Pi setup guide](docs/RPI5_SETUP.md).
 
 Command-line adapter, inventory, and performance tools remain available for

@@ -1,36 +1,16 @@
-"""Compare cold, status-only reads with the target radio scanning or idle."""
+"""Compare cold, status-only reads with the selected radio scanning or idle."""
 
 import argparse
 import asyncio
-import importlib.util
-from dataclasses import replace
-from pathlib import Path
 
-from bleak import BleakScanner
-from dbus_fast import BusType, Message, MessageType
-from dbus_fast.aio import MessageBus
-
-from graber.bluetooth.adapter_manager import AdapterManager
+from graber.bluetooth.adapter_manager import AdapterHealthStatus, AdapterManager
 from graber.bluetooth.ble_transport import BleakTransport
-from graber.config import load_config
+from graber.config import RetryConfig, load_config
 from graber.diagnostics import resolve_configured_adapters
-
-spec = importlib.util.spec_from_file_location(
-    "crossover", Path(__file__).with_name("status-crossover.py")
+from graber.diagnostics.events import TelemetryEvent
+from graber.diagnostics.status_trials import (
+    StatusTrial, is_discovering, prepare_trial, require_controller_stopped, run_trial, write_record,
 )
-crossover = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(crossover)
-
-
-async def is_discovering(bus, adapter):
-    reply = await bus.call(Message(
-        destination="org.bluez", path=f"/org/bluez/{adapter}",
-        interface="org.freedesktop.DBus.Properties", member="Get",
-        signature="ss", body=["org.bluez.Adapter1", "Discovering"],
-    ))
-    if reply.message_type != MessageType.METHOD_RETURN:
-        raise RuntimeError("unable to verify adapter scan state")
-    return reply.body[0].value
 
 
 class TrialTransport(BleakTransport):
@@ -48,24 +28,21 @@ class TrialTransport(BleakTransport):
         return await super().connect(device, adapter, timeout_s)
 
 
-async def run_trial(bus, manager, config, shade, adapter_id, round_number, scanning):
-    crossover.require_controller_stopped()
-    (runtime,) = await manager.candidates(replace(shade, fallback_adapters=()))
-    adapter = runtime.resolved.device
-    path = f"/org/bluez/{adapter}/dev_{shade.address.upper().replace(':', '_')}"
-    await crossover.wait_for_disconnect(path)
+async def run_treatment(bus, manager: AdapterManager, retry: RetryConfig,
+                        trial: StatusTrial, scanning: bool) -> None:
+    from bleak import BleakScanner
+
     transport = TrialTransport(bus, scanning)
     fresh = asyncio.Event()
+    wanted = trial.blind.address.upper()
 
     def detected(device, advertisement):
-        if device.address.upper() == shade.address.upper():
-            transport._remember(adapter, transport._discovered(device, advertisement))
+        if device.address.upper() == wanted:
+            transport.remember_advertisement(trial.hci_name, device, advertisement)
             fresh.set()
 
-    scanner = BleakScanner(detection_callback=detected, adapter=adapter)
-    trial = dict(round=round_number, blind_id=shade.id, adapter_id=adapter_id,
-                 scanning=scanning)
-    crossover.write_record(event="scan_trial_start", **trial)
+    scanner = BleakScanner(detection_callback=detected, adapter=trial.hci_name)
+    trial.record(TelemetryEvent.SCAN_TRIAL_START, scanning=scanning)
     await asyncio.wait_for(scanner.start(), 8)
     stopped = False
     try:
@@ -73,40 +50,54 @@ async def run_trial(bus, manager, config, shade, adapter_id, round_number, scann
         if not scanning:
             await asyncio.wait_for(scanner.stop(), 8)
             stopped = True
-        await crossover.run_trial(manager, transport, config, shade, adapter_id, round_number)
-        crossover.write_record(event="scan_trial_end", **trial,
-                               scan_verified=bool(transport.scan_checks) and all(transport.scan_checks))
+        await run_trial(manager, transport, retry, trial)
+        trial.record(TelemetryEvent.SCAN_TRIAL_END, scanning=scanning,
+                     scan_verified=bool(transport.scan_checks) and all(transport.scan_checks))
     finally:
         if not stopped:
             await asyncio.wait_for(scanner.stop(), 8)
 
 
-async def run(args):
-    crossover.require_controller_stopped()
+async def run(args: argparse.Namespace) -> None:
+    from dbus_fast import BusType
+    from dbus_fast.aio import MessageBus
+
+    require_controller_stopped()
     config = load_config(args.config, args.secrets)
-    shades = {shade.id: shade for shade in config.blinds}
-    manager = AdapterManager(config.adapters, resolve_configured_adapters)
+    blinds = {blind.id: blind for blind in config.blinds}
+    selected_blinds = [blinds[blind_id] for blind_id in args.blinds]
+    adapters = {adapter.id: adapter for adapter in config.adapters}
+    manager = AdapterManager((adapters[args.adapter],), resolve_configured_adapters)
     await manager.refresh()
+    if manager.health()[args.adapter]["status"] != AdapterHealthStatus.ONLINE:
+        raise RuntimeError("test adapter must resolve and be powered")
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     try:
         for round_number in range(1, args.rounds + 1):
-            for blind_id in ("sitting_room", "living_room_middle"):
-                shade = shades[blind_id]
+            for blind in selected_blinds:
                 for scanning in ((True, False) if round_number % 2 else (False, True)):
-                    await run_trial(bus, manager, config, shade, shade.preferred_adapter,
-                                    round_number, scanning)
+                    trial = await prepare_trial(manager, blind, args.adapter, round_number)
+                    await run_treatment(bus, manager, config.retry, trial, scanning)
                     await asyncio.sleep(1)
     finally:
         bus.disconnect()
 
 
-if __name__ == "__main__":
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--secrets", required=True)
     parser.add_argument("--rounds", type=int, choices=(2, 3, 4), default=4)
+    parser.add_argument("--blinds", nargs="+", required=True, metavar="BLIND_ID")
+    parser.add_argument("--adapter", required=True, metavar="ADAPTER_ID")
+    args = parser.parse_args()
     try:
-        asyncio.run(run(parser.parse_args()))
+        asyncio.run(run(args))
     except Exception as exc:
-        crossover.write_record(event="scan_aborted", error_type=type(exc).__name__)
-        raise SystemExit(1) from None
+        write_record(event=TelemetryEvent.SCAN_ABORTED, error_type=type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

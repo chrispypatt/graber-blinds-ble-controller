@@ -1,5 +1,6 @@
 import asyncio
 
+from graber.control.commands import PositionState, WriteAcknowledgement
 from graber.main import publish_command_lifecycle, refresh_battery_periodically
 
 
@@ -9,7 +10,9 @@ class FakeBlind:
             "id": "test_blind",
             "battery_interval_s": interval_s,
         })()
-        self.state = type("State", (), {"battery": battery})()
+        self.state = PositionState()
+        if battery is not None:
+            self.state.observe_battery(battery, 1)
         self.battery_read_since_start = battery is not None
         self.error = error
         self.calls = 0
@@ -21,7 +24,7 @@ class FakeBlind:
         self.called.set()
         if self.error:
             raise self.error
-        self.state.battery = 75
+        self.state.observe_battery(75, 1)
         return self.state
 
 
@@ -42,7 +45,7 @@ def test_unknown_battery_refreshes_immediately():
         try:
             await asyncio.wait_for(blind.called.wait(), 0.1)
             assert blind.calls == 1
-            assert blind.state.battery == 75
+            assert blind.state.battery.accepted_percentage == 75
         finally:
             await cancel_task(task)
     asyncio.run(scenario())
@@ -139,22 +142,14 @@ class FakeController:
 
 def test_final_write_ack_transitions_to_awaiting_feedback():
     controller = FakeController()
-    publish_command_lifecycle(controller, "gatt_write_acknowledged", {
-        "blind_id": "dining_left",
-        "command_id": "move-1",
-        "step": 2,
-        "steps": 2,
-    })
+    publish_command_lifecycle(controller, WriteAcknowledgement("dining_left", "move-1", 2, 2, False))
     assert controller.events == [
         ("dining_left", "write_acknowledged", "move-1"),
         ("dining_left", "awaiting_feedback", "move-1"),
     ]
 
 
-def test_non_write_telemetry_does_not_change_command_lifecycle():
+def test_internal_stop_ack_does_not_change_visible_lifecycle():
     controller = FakeController()
-    publish_command_lifecycle(controller, "movement_observed", {
-        "blind_id": "dining_left",
-        "command_id": "move-1",
-    })
+    publish_command_lifecycle(controller, WriteAcknowledgement("dining_left", "move-1:stop", 1, 1, True))
     assert controller.events == []

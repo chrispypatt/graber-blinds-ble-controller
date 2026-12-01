@@ -1,13 +1,28 @@
 # Linux controller architecture
 
 The portal runs one local service at a time. In setup mode, the wizard discovers
-USB radios and shades and saves their configuration. In control mode, the web
+USB radios and blinds and saves their configuration. In control mode, the web
 API and the optional MQTT bridge share the same command dispatcher for each
 blind. Switching modes stops the previous service before starting its replacement.
 
+## Follow one blind command
+
+For a single-rail blind, Open reaches one dispatcher and sends a bottom target
+of 100 followed by the direct-command execute byte `0x14`. Close uses a target
+of 0. The dispatcher waits for fresh position feedback to confirm the endpoint.
+
+For a top-down/bottom-up (TDBU) blind, the top and bottom controls act on their
+respective rails. Selecting 30% open on the top control is converted to raw 70
+before the dispatcher receives it. That request writes the top target and
+sends `0x14` through the Execute characteristic. Full Open and Close instead
+use the motor's dedicated commands, which move the two-rail assembly to known
+endpoints. The controller reports an acknowledged move as unconfirmed if the
+required feedback never arrives. It suppresses replay after an acknowledged
+movement write.
+
 ## Follow a group Open
 
-Consider a group of six shades spread across three USB adapters.
+Consider a group of six blinds spread across three USB adapters.
 
 1. The controller receives one group command from the web API or MQTT. In the
    default `best_effort` mode, it submits Open to all six member dispatchers.
@@ -20,7 +35,7 @@ Consider a group of six shades spread across three USB adapters.
 3. Each adapter limits its own active sessions and concurrent cold connections.
    With one cold slot per adapter, three radios can be connecting at once.
    A cold slot covers discovery and connection. Once BlueZ connects, the next
-   shade on that radio can start connecting while the previous shade
+   blind on that radio can start connecting while the previous blind
    subscribes to rail notifications and authenticates.
 4. The blind sends the motor's GATT writes in protocol order. An acknowledgement
    confirms delivery. The controller uses fresh GATT feedback to assess the
@@ -33,7 +48,8 @@ Consider a group of six shades spread across three USB adapters.
 For a group configured as `synchronized`, the controller first prepares the
 members' sessions within `prepare_timeout_s`. When a member fails preparation,
 `partial_failure` selects whether to release the ready members or abort the
-prepared movements. Stop bypasses this barrier. A conflicting movement for a
+prepared movements. A member must finish preparing for this request before it
+can pass the barrier. Stop bypasses this barrier. A conflicting movement for a
 busy blind triggers a Stop, and the dispatcher waits for confirmation before
 releasing its replacement.
 
@@ -42,7 +58,7 @@ releasing its replacement.
 The advertisement monitor listens on the available radios. Supported motor
 advertisements can update the last observed rail positions. During a command,
 GATT rail notifications and explicit reads provide feedback from the connected
-motor. For top-down/bottom-up shades, the MQTT and web interfaces translate
+motor. For top-down/bottom-up blinds, the MQTT and web interfaces translate
 the top rail's raw position to the user-facing direction.
 
 Battery comes from reading the GATT Battery Level characteristic. After a
@@ -51,6 +67,16 @@ session. A periodic status refresh also reads rail positions and battery. A
 connection opened solely for that refresh closes when the read finishes.
 Movement sessions have a configurable idle hold so a follow-up command can
 reuse the connection.
+
+### Notification setup and cold movement
+
+The production controller subscribes to rail notifications before sending a
+movement command. Synthetic tests compare this order with a deferred
+subscription and an immediate authenticated read. Deferring the subscription
+reduces time to the write by the injected setup delay, but can miss early
+movement that settles before the subscription starts. The current order stays
+in use until a hardware comparison can measure motion independently of the
+notification callback and confirm equivalent feedback and Stop behavior.
 
 ## MQTT state delivery
 

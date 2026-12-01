@@ -36,7 +36,7 @@ def test_init_creates_v2_recovery_without_plaintext(tmp_path):
     assert record["recovery"]["username"] == "admin"
     assert RECOVERY_PASSWORD not in store.path.read_text(encoding="utf-8")
     assert store.path.stat().st_mode & 0o777 == 0o600
-    assert store.authenticate("ADMIN", RECOVERY_PASSWORD) == ("recovery", "admin")
+    assert store.authenticate("ADMIN", RECOVERY_PASSWORD) == passwords.AuthenticatedUser(passwords.AuthRole.RECOVERY, "admin")
     assert store.setup_required
 
 
@@ -72,7 +72,7 @@ def test_owner_is_separate_and_admin_is_reserved_case_insensitively(tmp_path):
         with pytest.raises(AuthError, match="reserved"):
             store.set_owner(reserved, OWNER_PASSWORD)
     store.set_owner("chris", OWNER_PASSWORD)
-    assert store.authenticate("CHRIS", OWNER_PASSWORD) == ("owner", "chris")
+    assert store.authenticate("CHRIS", OWNER_PASSWORD) == passwords.AuthenticatedUser(passwords.AuthRole.OWNER, "chris")
     assert store.verify("admin", RECOVERY_PASSWORD)
     assert not store.setup_required
 
@@ -137,14 +137,16 @@ def test_private_permissions_symlinks_and_malformed_costs_are_rejected(tmp_path)
 def test_sessions_expire_are_bounded_and_store_no_raw_token():
     now = [100.0]
     sessions = SessionStore(ttl_s=60, maximum=2, clock=lambda: now[0])
-    first_token, first = sessions.create("owner")
-    second_token, _ = sessions.create("owner")
-    third_token, _ = sessions.create("owner")
-    assert first_token not in sessions._sessions
-    assert sessions.get(first_token) is None
+    first = sessions.create("owner")
+    second_token = sessions.create("owner").token
+    third_token = sessions.create("owner").token
+    assert first.token not in sessions._sessions
+    assert first.token not in repr(first)
+    assert first.session.csrf_token not in repr(first)
+    assert sessions.get(first.token) is None
     assert sessions.get(second_token) is not None
     assert sessions.get(third_token) is not None
-    assert first.expires_at == 160.0
+    assert first.session.expires_at == 160.0
     now[0] = 161.0
     assert sessions.get(second_token) is None
 
@@ -164,12 +166,12 @@ def test_session_and_limiter_state_are_safe_across_worker_threads():
     sessions = SessionStore(ttl_s=60, maximum=512)
     limiter = LoginLimiter(attempts=500, window_s=60)
     def exercise(index):
-        token, created = sessions.create(f"user-{index}")
-        assert sessions.get(token) == created
+        created = sessions.create(f"user-{index}")
+        assert sessions.get(created.token) == created.session
         limiter.failed(f"client-{index % 4}")
         limiter.retry_after(f"client-{index % 4}")
         if index % 2:
-            sessions.remove(token)
+            sessions.remove(created.token)
     with ThreadPoolExecutor(max_workers=12) as executor:
         list(executor.map(exercise, range(300)))
     assert len(sessions._sessions) <= 300
@@ -178,20 +180,20 @@ def test_session_and_limiter_state_are_safe_across_worker_threads():
 def test_fresh_admin_session_creates_owner_and_both_accounts_remain_valid(tmp_path):
     store, _ = initialized_store(tmp_path, owner=False)
     manager = AuthManager(store, secure_cookie=False)
-    _, admin = manager.login("one", "admin", RECOVERY_PASSWORD)
+    admin = manager.login("one", "admin", RECOVERY_PASSWORD).session
     assert admin.role == "recovery" and admin.setup_required
-    _, owner = manager.configure_owner(admin, "chris", OWNER_PASSWORD)
+    owner = manager.configure_owner(admin, "chris", OWNER_PASSWORD).session
     assert owner.role == "owner" and not owner.setup_required
-    assert manager.login("two", "admin", RECOVERY_PASSWORD)[1].role == "recovery"
-    assert manager.login("three", "chris", OWNER_PASSWORD)[1].role == "owner"
+    assert manager.login("two", "admin", RECOVERY_PASSWORD).session.role == "recovery"
+    assert manager.login("three", "chris", OWNER_PASSWORD).session.role == "owner"
 
 
 def test_admin_replaces_owner_and_stale_owner_cannot_change_password(tmp_path):
     store, _ = initialized_store(tmp_path)
     manager = AuthManager(store, secure_cookie=False)
-    _, stale_owner = manager.login("one", "owner", OWNER_PASSWORD)
-    _, admin = manager.login("two", "admin", RECOVERY_PASSWORD)
-    _, replacement = manager.configure_owner(admin, "new_owner", "replacement secure password")
+    stale_owner = manager.login("one", "owner", OWNER_PASSWORD).session
+    admin = manager.login("two", "admin", RECOVERY_PASSWORD).session
+    replacement = manager.configure_owner(admin, "new_owner", "replacement secure password").session
     assert replacement.username == "new_owner"
     assert manager.login("three", "owner", OWNER_PASSWORD) is None
     assert manager.login("four", "new_owner", "replacement secure password") is not None
@@ -203,7 +205,7 @@ def test_admin_replaces_owner_and_stale_owner_cannot_change_password(tmp_path):
 def test_recovery_cannot_be_changed_through_browser_manager(tmp_path):
     store, _ = initialized_store(tmp_path)
     manager = AuthManager(store, secure_cookie=False)
-    _, admin = manager.login("one", "admin", RECOVERY_PASSWORD)
+    admin = manager.login("one", "admin", RECOVERY_PASSWORD).session
     with pytest.raises(AuthError, match="command line"):
         manager.change_password(admin, RECOVERY_PASSWORD, "new recovery password")
 
@@ -211,7 +213,7 @@ def test_recovery_cannot_be_changed_through_browser_manager(tmp_path):
 def test_concurrent_owner_replacement_accepts_only_one_generation(tmp_path):
     store, _ = initialized_store(tmp_path)
     manager = AuthManager(store, secure_cookie=False)
-    _, admin = manager.login("one", "admin", RECOVERY_PASSWORD)
+    admin = manager.login("one", "admin", RECOVERY_PASSWORD).session
     def replace(index):
         try:
             return manager.configure_owner(admin, f"owner_{index}", f"secure replacement {index}")
@@ -241,28 +243,28 @@ def test_cli_init_recovery_rotation_and_owner_reset(tmp_path, monkeypatch, capsy
 def test_persisted_owner_session_survives_restart_and_logout_revokes_it(tmp_path):
     store, _ = initialized_store(tmp_path)
     path = tmp_path / "sessions.json"
-    token, session = AuthManager(store, session_path=path).login("client", "owner", OWNER_PASSWORD)
+    login = AuthManager(store, session_path=path).login("client", "owner", OWNER_PASSWORD)
     restarted = AuthManager(store, session_path=path)
-    assert restarted.get_session(token) == session
-    assert token not in path.read_text()
+    assert restarted.get_session(login.token) == login.session
+    assert login.token not in path.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
-    restarted.sessions.remove(token)
-    assert AuthManager(store, session_path=path).get_session(token) is None
+    restarted.sessions.remove(login.token)
+    assert AuthManager(store, session_path=path).get_session(login.token) is None
 
 
 def test_persistent_sessions_reject_external_password_changes_and_keep_new_login(tmp_path):
     store, _ = initialized_store(tmp_path)
     path = tmp_path / "sessions.json"
     manager = AuthManager(store, session_path=path)
-    old, _ = manager.login("client", "owner", OWNER_PASSWORD)
+    old = manager.login("client", "owner", OWNER_PASSWORD).token
     store.set_owner("owner", "new strong password")
     assert manager.get_session(old) is None
     restarted = AuthManager(store, session_path=path)
     assert restarted.get_session(old) is None
-    token, session = restarted.login("client", "owner", "new strong password")
-    replacement, _ = restarted.change_password(session, "new strong password", OWNER_PASSWORD)
+    login = restarted.login("client", "owner", "new strong password")
+    replacement = restarted.change_password(login.session, "new strong password", OWNER_PASSWORD).token
     again = AuthManager(store, session_path=path)
-    assert again.get_session(token) is None
+    assert again.get_session(login.token) is None
     assert again.get_session(replacement) is not None
 
 
@@ -270,7 +272,7 @@ def test_persisted_sessions_keep_original_expiry(tmp_path):
     now = [100.0]
     path = tmp_path / "sessions.json"
     sessions = SessionStore(ttl_s=60, clock=lambda: now[0], path=path)
-    token, _ = sessions.create("owner", credential_revision="test")
+    token = sessions.create("owner", credential_revision="test").token
     now[0] = 140
     assert SessionStore(ttl_s=60, clock=lambda: now[0], path=path).get(token).expires_at == 160
     now[0] = 161

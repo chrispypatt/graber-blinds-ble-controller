@@ -8,6 +8,8 @@ import statistics
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
+from .events import TelemetryEvent
+
 
 def percentile(values: Sequence[float], percent: float) -> float | None:
     if not values:
@@ -51,37 +53,36 @@ LATENCY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
-_PREFERRED_METRIC_EVENTS: dict[str, tuple[str, ...]] = {
-    "controller_queue_ms": ("command_received",),
-    "dispatcher_queue_ms": ("dispatcher_command_started",),
-    "dispatcher_execution_ms": ("dispatcher_command_completed",),
-    "dispatcher_total_ms": ("dispatcher_command_completed",),
-    "cold_queue_ms": ("connection_attempt_succeeded",),
-    "advertisement_latency_ms": ("connection_attempt_succeeded",),
-    "connection_latency_ms": ("connection_attempt_succeeded",),
-    "bluez_first_link_ms": ("connection_ready", "connection_phase_failed"),
-    "bluez_service_resolution_ms": ("connection_ready", "connection_phase_failed"),
-    "notification_setup_latency_ms": ("connection_ready",),
-    "gatt_setup_latency_ms": ("connection_ready",),
-    "authentication_latency_ms": ("connection_ready",),
-    "write_ack_latency_ms": (
-        "command_completed", "command_failed", "command_completion_unconfirmed",
-    ),
-    "movement_start_latency_ms": (
-        "command_completed", "command_failed", "command_completion_unconfirmed",
-    ),
-    "feedback_latency_ms": (
-        "command_completed", "command_failed", "command_completion_unconfirmed",
-    ),
-    "feedback_first_sample_ms": ("feedback_observed",),
-    "total_latency_ms": (
-        "command_completed", "command_failed", "command_completion_unconfirmed",
-    ),
-    "connection_duration_ms": ("disconnected",),
-    "group_prepare_ms": ("group_preparation_completed",),
-    "group_duration_ms": ("group_command_completed",),
-    "dispatch_spread_ms": ("group_command_completed",),
-    "movement_start_spread_ms": ("group_command_completed",),
+TERMINAL_EVENTS = (
+    TelemetryEvent.COMMAND_COMPLETED,
+    TelemetryEvent.COMMAND_FAILED,
+    TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED,
+)
+
+
+_PREFERRED_METRIC_EVENTS: dict[str, tuple[TelemetryEvent, ...]] = {
+    "controller_queue_ms": (TelemetryEvent.COMMAND_RECEIVED,),
+    "dispatcher_queue_ms": (TelemetryEvent.DISPATCHER_COMMAND_STARTED,),
+    "dispatcher_execution_ms": (TelemetryEvent.DISPATCHER_COMMAND_COMPLETED,),
+    "dispatcher_total_ms": (TelemetryEvent.DISPATCHER_COMMAND_COMPLETED,),
+    "cold_queue_ms": (TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED,),
+    "advertisement_latency_ms": (TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED,),
+    "connection_latency_ms": (TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED,),
+    "bluez_first_link_ms": (TelemetryEvent.CONNECTION_READY, TelemetryEvent.CONNECTION_PHASE_FAILED),
+    "bluez_service_resolution_ms": (TelemetryEvent.CONNECTION_READY, TelemetryEvent.CONNECTION_PHASE_FAILED),
+    "notification_setup_latency_ms": (TelemetryEvent.CONNECTION_READY,),
+    "gatt_setup_latency_ms": (TelemetryEvent.CONNECTION_READY,),
+    "authentication_latency_ms": (TelemetryEvent.CONNECTION_READY,),
+    "write_ack_latency_ms": TERMINAL_EVENTS,
+    "movement_start_latency_ms": TERMINAL_EVENTS,
+    "feedback_latency_ms": TERMINAL_EVENTS,
+    "feedback_first_sample_ms": (TelemetryEvent.FEEDBACK_OBSERVED,),
+    "total_latency_ms": TERMINAL_EVENTS,
+    "connection_duration_ms": (TelemetryEvent.DISCONNECTED,),
+    "group_prepare_ms": (TelemetryEvent.GROUP_PREPARATION_COMPLETED,),
+    "group_duration_ms": (TelemetryEvent.GROUP_COMMAND_COMPLETED,),
+    "dispatch_spread_ms": (TelemetryEvent.GROUP_COMMAND_COMPLETED,),
+    "movement_start_spread_ms": (TelemetryEvent.GROUP_COMMAND_COMPLETED,),
 }
 
 
@@ -153,9 +154,6 @@ def _iso_timestamp(value: object) -> str | None:
     return datetime.fromtimestamp(float(value), timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-TERMINAL_EVENTS = {"command_completed", "command_failed", "command_completion_unconfirmed"}
-
-
 def _ratio(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
     if not items:
         return None
@@ -167,7 +165,7 @@ def _ratio(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
         if key == "write_acknowledged":
             return item.get("command_ack_ms") is not None
         if key == "completed":
-            return item.get("outcome") == "completed" or item.get("event") == "command_completed"
+            return item.get("outcome") == "completed" or item.get("event") == TelemetryEvent.COMMAND_COMPLETED
         return False
     return sum(observed(item) for item in items) / len(items)
 
@@ -188,8 +186,8 @@ def _first_attempt_ratio(items: Sequence[Mapping[str, Any]]) -> float | None:
 
 
 def _connection_success(items: Sequence[Mapping[str, Any]]) -> tuple[int, int, float | None]:
-    starts = [row for row in items if row.get("event") == "connection_attempt_started"]
-    successes = [row for row in items if row.get("event") == "connection_attempt_succeeded"]
+    starts = [row for row in items if row.get("event") == TelemetryEvent.CONNECTION_ATTEMPT_STARTED]
+    successes = [row for row in items if row.get("event") == TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED]
     first_starts = sum(int(row.get("attempt", 0)) == 1 for row in starts)
     first_successes = sum(int(row.get("attempt", 0)) == 1 for row in successes)
     return len(starts), len(successes), (
@@ -202,7 +200,7 @@ def _scope_summary(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         row for row in items if row.get("event") in TERMINAL_EVENTS or "event" not in row
     ]
     attempts, successes, first_ratio = _connection_success(items)
-    retry_events = sum(row.get("event") == "command_retry_scheduled" for row in items)
+    retry_events = sum(row.get("event") == TelemetryEvent.COMMAND_RETRY_SCHEDULED for row in items)
     retries = retry_events or sum(
         max(0, int(row.get("attempt", row.get("attempts", 1))) - 1)
         for row in item_terminal
@@ -234,17 +232,17 @@ def _daily_counts(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, int]
         })
         item["records"] += 1
         event = row.get("event")
-        if event == "command_received":
+        if event == TelemetryEvent.COMMAND_RECEIVED:
             item["commands"] += 1
-        elif event == "command_completed":
+        elif event == TelemetryEvent.COMMAND_COMPLETED:
             item["completed"] += 1
-        elif event in {"command_failed", "command_completion_unconfirmed"}:
+        elif event in {TelemetryEvent.COMMAND_FAILED, TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED}:
             item["failed"] += 1
-        elif event == "connection_attempt_started":
+        elif event == TelemetryEvent.CONNECTION_ATTEMPT_STARTED:
             item["connection_attempts"] += 1
-        elif event == "connection_attempt_failed":
+        elif event == TelemetryEvent.CONNECTION_ATTEMPT_FAILED:
             item["connection_failures"] += 1
-        elif event == "group_command_received":
+        elif event == TelemetryEvent.GROUP_COMMAND_RECEIVED:
             item["group_commands"] += 1
     return dict(sorted(daily.items()))
 
@@ -291,8 +289,8 @@ def summarize_operations(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
 
     rows = list(records)
     terminal = [row for row in rows if row.get("event") in TERMINAL_EVENTS or "event" not in row]
-    connection_starts = [row for row in rows if row.get("event") == "connection_attempt_started"]
-    connection_successes = [row for row in rows if row.get("event") == "connection_attempt_succeeded"]
+    connection_starts = [row for row in rows if row.get("event") == TelemetryEvent.CONNECTION_ATTEMPT_STARTED]
+    connection_successes = [row for row in rows if row.get("event") == TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED]
     started_commands = {
         str(row.get("command_id", row.get("blind_id", "unknown"))) for row in connection_starts
     }
@@ -303,12 +301,14 @@ def summarize_operations(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
     failures: dict[str, int] = {}
     group_phase_failures: dict[str, int] = {}
     for row in rows:
-        if row.get("event") == "connection_phase_failed" and row.get("operation") == "group_prepare":
+        if row.get("event") == TelemetryEvent.CONNECTION_PHASE_FAILED and row.get("operation") == "group_prepare":
             phase = str(row.get("phase", "unknown"))
             key = f"{phase}:{_failure_category(row)}"
             group_phase_failures[key] = group_phase_failures.get(key, 0) + 1
         if row.get("event") in {
-            "connection_attempt_failed", "command_failed", "command_completion_unconfirmed",
+            TelemetryEvent.CONNECTION_ATTEMPT_FAILED,
+            TelemetryEvent.COMMAND_FAILED,
+            TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED,
         }:
             category = _failure_category(row)
             failures[category] = failures.get(category, 0) + 1
@@ -319,7 +319,7 @@ def summarize_operations(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
         and math.isfinite(float(row["recorded_at"]))
     ]
     outliers, outliers_by_stage = _outliers(rows)
-    group_terminal = [row for row in rows if row.get("event") == "group_command_completed"]
+    group_terminal = [row for row in rows if row.get("event") == TelemetryEvent.GROUP_COMMAND_COMPLETED]
     return {
         "period": {
             "start": _iso_timestamp(min(timestamps)) if timestamps else None,
@@ -345,7 +345,7 @@ def summarize_operations(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
         "movement_observed": _ratio(terminal, "movement_observed"),
         "completed": _ratio(terminal, "completed"),
         "retry_count": (
-            sum(row.get("event") == "command_retry_scheduled" for row in rows)
+            sum(row.get("event") == TelemetryEvent.COMMAND_RETRY_SCHEDULED for row in rows)
             or sum(max(0, int(row.get("attempt", row.get("attempts", 1))) - 1) for row in terminal)
         ),
         "latencies": _latency_summary(rows),
@@ -368,7 +368,7 @@ def summarize_operations(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]
             "latencies": _latency_summary(group_terminal),
             "by_group": {
                 group: {
-                    "samples": sum(row.get("event") == "group_command_completed" for row in items),
+                    "samples": sum(row.get("event") == TelemetryEvent.GROUP_COMMAND_COMPLETED for row in items),
                     "failed_members": sum(int(row.get("failed_count", 0)) for row in items),
                     "latencies": _latency_summary(items),
                 }

@@ -8,10 +8,13 @@ import ipaddress
 import os
 import secrets
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from graber.diagnostics.adapters import discover_adapters
+from graber.util.configuration_files import configuration_pair
 from graber.webapp import ASSET_ROOT
+
 from .configuration import load_known_credentials, load_saved_setup
 from .jog import jog_device
 from .session import SetupSession
@@ -105,7 +108,10 @@ def create_app(session: SetupSession, settings: SetupWebSettings,
     async def configure(request: Any) -> Any:
         authorize(request)
         key = request.match_info["key"]
-        session.configure(key, await request.json())
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("blind configuration must be an object")
+        session.configure(key, body)
         return web.json_response({
             "saved": True,
             "device": session.devices[key].browser_dict(session.allow_code_read),
@@ -141,8 +147,8 @@ def create_app(session: SetupSession, settings: SetupWebSettings,
     async def export(request: Any) -> Any:
         authorize(request)
         await session.refresh_adapters()
-        config_path, secrets_path = session.export()
-        return web.json_response({"config": str(config_path), "secrets": str(secrets_path)})
+        paths = session.export()
+        return web.json_response({"config": str(paths.config), "secrets": str(paths.secrets)})
 
     app = web.Application(middlewares=[guard])
     app.router.add_get("/", index)
@@ -189,6 +195,16 @@ def main(argv: list[str] | None = None) -> None:
     if not networks:
         raise SystemExit("at least one --allowed-network is required for a non-loopback bind")
     settings = SetupWebSettings(args.host, args.port, networks, args.allow_jog, token)
+    # A killed first-time export may have left enough files for the launcher
+    # to select saved setup even though that pair never committed.
+    if args.export_dir and (directory := Path(args.export_dir)).is_dir():
+        with configuration_pair(directory / "config.toml", directory / "secrets.toml"):
+            pass
+        if (args.existing_config and args.existing_secrets
+            and Path(args.existing_config).resolve() == (directory / "config.toml").resolve()
+            and Path(args.existing_secrets).resolve() == (directory / "secrets.toml").resolve()
+            and not Path(args.existing_config).exists() and not Path(args.existing_secrets).exists()):
+            args.existing_config = args.existing_secrets = None
     known_credentials = load_known_credentials(args.known_secrets) if args.known_secrets else {}
     if bool(args.existing_config) != bool(args.existing_secrets):
         raise SystemExit("--existing-config and --existing-secrets must be provided together")

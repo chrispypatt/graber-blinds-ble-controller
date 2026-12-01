@@ -18,9 +18,9 @@ bluetoothctl list
 ```
 
 The onboard Bluetooth controller may also appear. Setup discovers powered
-external USB controllers. In a paired cold-start test across six shades, the
+external USB controllers. In a paired cold-start test across six blinds, the
 assigned USB adapters completed 48 of 48 status reads. The Pi 5 onboard radio
-completed 45 of 48. Its median time to connect was longer on every shade, and
+completed 45 of 48. Its median time to connect was longer on every blind, and
 it had three timeouts. These measurements cover connection and status reads.
 Group movement was timed separately with USB adapters.
 
@@ -76,21 +76,24 @@ port-forward this page.
 
 In the wizard:
 
-1. Scan for shades.
-2. Identify and name each shade.
+1. Scan for blinds.
+2. Identify and name each blind.
 3. Confirm single-rail or TDBU type.
-4. Choose its preferred adapter. Spread shades you often operate together
-   across USB adapters. For a six-shade group, start with three shades per
+4. Choose its preferred adapter. Spread blinds you often operate together
+   across USB adapters. For a six-blind group, start with three blinds per
    adapter on two radios, or two per adapter on three radios. The controller
    can start work on each radio independently. Three cold group Opens tested
-   on the three-per-radio split completed on all six shades. Start with one
+   on the three-per-radio split completed on all six blinds. Start with one
    new connection at a time on each radio (`max_cold_connections = 1`), then
    use the performance report to tune for your installation.
-5. Add each shade to the groups you want to operate with one command. For
-   example, a dining shade can belong to both “Dining Room” and “Main Floor”.
+5. Add each blind to the groups you want to operate with one command. For
+   example, a dining blind can belong to both “Dining Room” and “Main Floor”.
    Opening Main Floor from the control page sends Open to each member on its
    assigned adapter. With MQTT enabled, Home Assistant also discovers a cover
-   for groups with at least two shades. Individual controls remain available.
+   for groups with at least two blinds. An individual command goes to one
+   dispatcher. A group command submits separate requests for its members.
+   Best-effort groups can start each member as it becomes ready, while
+   synchronized groups prepare members before releasing their movement.
 6. Review the table and save.
 
 Saving writes the private configuration and switches the same web address to
@@ -98,9 +101,9 @@ the control page. Use **Edit setup** on the control page to return to the wizard
 the controller stops before setup starts, so both modes never access Bluetooth
 at the same time.
 
-Scanning, credential lookup, and saving do not move a shade. **Identify with
-jog** moves the selected shade briefly and only after you click it. Stay in the
-room and stop every other automated controller for that shade first. Never
+Scanning, credential lookup, and saving do not move a blind. **Identify with
+jog** moves the selected blind briefly and only after you click it. Stay in the
+room and stop every other automated controller for that blind first. Never
 reset or re-pair a motor.
 
 ## Verify and operate
@@ -142,7 +145,10 @@ bounded JSONL trace of command queuing, adapter admission, discovery, connect,
 GATT setup, authentication, writes, feedback, retries, group spread, and
 disconnect cleanup. It excludes access codes, protocol payloads, and raw
 controller addresses. The active file rotates to one `.1` backup at
-`metrics_max_bytes`, limiting microSD use.
+`metrics_max_bytes`, limiting microSD use. Omit `metrics_path` to disable this file. Use
+`--log-level warning` to suppress informational journal entries. Journal
+retention is managed by systemd. The battery history is replaced as a
+snapshot instead of appended. Command progress works with either sink disabled.
 
 Review all retained data at any time:
 
@@ -163,21 +169,28 @@ service marks it unavailable, bounds affected work, discards stale BlueZ device
 objects, and automatically returns it to service when the same stable identity
 reappears. It does not fall back to onboard Bluetooth or require a Pi reboot.
 
-To validate recovery without moving a shade:
+The health refresh checks about every 30 seconds. Power recovery requires a
+uniquely matched USB adapter with `auto_recover_power = true` and a definite
+Powered-off state. The recovery helper checks the adapter identity, clears a
+soft radio block if needed, tries to power on through BlueZ, and verifies the
+same adapter is now powered. A disconnected USB adapter or a hard block still
+appears unavailable until the hardware is restored.
 
-1. Pause shade automations and confirm no command is active in the control page.
+To validate recovery without moving a blind:
+
+1. Pause blind automations and confirm no command is active in the control page.
 2. Record the external adapters with `bluetoothctl list`. Run the adapter
    diagnostic with your installed count, for example
    `/opt/graber-controller/.venv/bin/python -m graber.diagnostic_cli adapters --expected 2`
    for two USB adapters.
 3. Disconnect one USB adapter, leaving the other attached. Confirm its health
-   becomes `unavailable` while unrelated shades and the service remain available.
+   becomes `unavailable` while unrelated blinds and the service remain available.
 4. Reconnect it to the same USB path. Confirm health returns to `online` without
    restarting the service, then repeat for each remaining adapter.
 
 Health includes connection attempts/successes, failures, disconnects,
 recoveries, and the last unavailable/recovered times. This validation performs
-no shade command; do not use Identify or a control button during it.
+no blind command; do not use Identify or a control button during it.
 
 ### Accounts and recovery
 
@@ -261,24 +274,25 @@ cover, battery, diagnostic, availability, and adapter-health entities before
 changing dashboards or automations. Movement command topics are never retained.
 Use broker TLS when it is available; see [Security and privacy](SECURITY.md).
 
-If replacing an existing controller, disable its shade automations before
-issuing the first movement through the Pi. Verify a single supervised shade
+If replacing an existing controller, disable its blind automations before
+issuing the first movement through the Pi. Verify a single supervised blind
 before enabling group automations.
 
 ### Alexa through Home Assistant Cloud
 
-MQTT Discovery classifies the native cover entities as shades. Expose those
+MQTT Discovery uses Home Assistant’s `shade` device class for blind covers. Expose those
 covers directly to Alexa for Open, Close, Stop, and supported position commands;
-do not create separate Open/Close/Stop scripts. TDBU shades also receive a
-full-shade cover for verified full Open, full Close, and Stop. Their bottom and
+do not create separate Open/Close/Stop scripts. TDBU blinds also receive a
+full-blind cover for verified full Open, full Close, and Stop. Their bottom and
 top rail covers remain available for explicit rail positioning, while the
-full-shade cover intentionally has no arbitrary position control.
+full-blind cover intentionally has no arbitrary position control.
 
-In Home Assistant's voice-assistant exposure settings, expose only the native
-shade and group covers you want Alexa to discover. Hide legacy Alexa movement
-scripts and old controller entities, then run Alexa device discovery. Retain a
-narrowly named Favorite script only when that voice action is wanted, because
-Favorite is not a native cover capability.
+In Home Assistant's voice-assistant settings, expose the cover entities you
+want Alexa to discover. Individual rail covers support percentages. Native
+Graber group covers support Open, Close, and Stop. For group percentages,
+create a Home Assistant Cover Group from the position-capable member covers
+and expose that group. Favorite can be exposed through a dedicated HA action
+because it is not part of the cover interface.
 
 ## Update or roll back
 
@@ -300,7 +314,7 @@ then re-enable the previous automation path:
 sudo systemctl disable --now graber-controller
 ```
 
-Rollback does not require re-pairing shades. Keep an encrypted backup of
+Rollback does not require re-pairing blinds. Keep an encrypted backup of
 `config.toml`, `secrets.toml`, `portal/auth.json`, and the private `setup-token`
 outside the microSD card. The setup token is the recovery password: anyone with
 it has administrative portal access. The session cookie is memory-only and is

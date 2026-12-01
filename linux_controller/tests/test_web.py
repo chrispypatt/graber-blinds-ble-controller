@@ -2,6 +2,9 @@ import asyncio
 
 import pytest
 
+from graber.bluetooth.protocol import CommandKind
+from graber.control.commands import TargetKind
+
 from graber.webapp.web import WebControlService, WebRequestError, WebSettings, create_app
 
 
@@ -28,7 +31,7 @@ def test_default_interface_is_read_only():
     controller = FakeController()
     service = WebControlService(controller)
     with pytest.raises(WebRequestError, match="disabled") as error:
-        asyncio.run(service.dispatch("left", {"action": "open"}, target_type="blind"))
+        asyncio.run(service.dispatch("left", {"action": "open"}, target_type=TargetKind.BLIND))
     assert error.value.status == 403
     assert controller.commands == []
 
@@ -40,16 +43,16 @@ def test_live_command_requires_token_when_configured():
     )
     with pytest.raises(WebRequestError, match="token"):
         asyncio.run(service.dispatch(
-            "left", {"action": "stop"}, target_type="blind", supplied_token="wrong"
+            "left", {"action": "stop"}, target_type=TargetKind.BLIND, supplied_token="wrong"
         ))
     result = asyncio.run(
         service.dispatch(
-            "left", {"action": "stop"}, target_type="blind",
+            "left", {"action": "stop"}, target_type=TargetKind.BLIND,
             supplied_token="private-token",
         )
     )
     assert result["accepted"] is True
-    assert controller.commands[0][1] == "stop"
+    assert controller.commands[0][1].kind is CommandKind.STOP
     assert controller.commands[0][2]["target_type"] == "blind"
 
 
@@ -60,16 +63,16 @@ def test_position_validation_and_command_id_passthrough():
         service.dispatch(
             "left",
             {"action": "set_bottom_position", "position": 25, "command_id": "browser-1"},
-            target_type="blind",
+            target_type=TargetKind.BLIND,
         )
     )
     assert result["command_id"] == "browser-1"
-    assert controller.commands[0][2]["position"] == 25
+    assert controller.commands[0][1].raw_position == 25
     with pytest.raises(WebRequestError, match="0 to 100"):
         asyncio.run(
             service.dispatch(
                 "left", {"action": "set_bottom_position", "position": 101},
-                target_type="blind",
+                target_type=TargetKind.BLIND,
             )
         )
 
@@ -81,17 +84,17 @@ def test_status_refresh_requires_token_and_rejects_groups():
     )
     with pytest.raises(WebRequestError, match="token"):
         asyncio.run(service.dispatch(
-            "left", {"action": "refresh_status"}, target_type="blind"
+            "left", {"action": "refresh_status"}, target_type=TargetKind.BLIND
         ))
     result = asyncio.run(service.dispatch(
-        "left", {"action": "refresh_status"}, target_type="blind",
+        "left", {"action": "refresh_status"}, target_type=TargetKind.BLIND,
         supplied_token="private-token",
     ))
     assert result["result"] == {"bottom": 42, "battery": 88}
     assert controller.refreshes == ["left"]
     with pytest.raises(WebRequestError, match="individual") as error:
         asyncio.run(service.dispatch(
-            "living", {"action": "refresh_status"}, target_type="group",
+            "living", {"action": "refresh_status"}, target_type=TargetKind.GROUP,
             supplied_token="private-token",
         ))
     assert error.value.status == 400

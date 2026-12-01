@@ -65,7 +65,7 @@ def test_favorite_and_preset_sequences():
 
 @pytest.mark.parametrize(
     ("direction", "execute"),
-    [(protocol.Operation.STACK_UP, b"\x18"), (protocol.Operation.STACK_DOWN, b"\x19")],
+    [(protocol.CommandKind.STACK_UP, b"\x18"), (protocol.CommandKind.STACK_DOWN, b"\x19")],
 )
 def test_stack_is_fixed_five_point_shared_relative_sequence(direction, execute):
     assert values(protocol.stack(direction)) == [
@@ -76,9 +76,9 @@ def test_stack_is_fixed_five_point_shared_relative_sequence(direction, execute):
 
 
 def test_top_position_is_inverted_only_at_home_assistant_boundary():
-    assert protocol.raw_to_home_assistant(protocol.Rail.BOTTOM, 31) == 31
-    assert protocol.raw_to_home_assistant(protocol.Rail.TOP, 31) == 69
-    assert protocol.home_assistant_to_raw(protocol.Rail.TOP, 69) == 31
+    assert protocol.raw_to_open_percentage(protocol.Rail.BOTTOM, 31) == 31
+    assert protocol.raw_to_open_percentage(protocol.Rail.TOP, 31) == 69
+    assert protocol.open_percentage_to_raw(protocol.Rail.TOP, 69) == 31
 
 
 @pytest.mark.parametrize(
@@ -132,7 +132,7 @@ def test_invalid_ranges_and_stack_operation_are_rejected():
     with pytest.raises(ValueError):
         protocol.preset(256)
     with pytest.raises(ValueError):
-        protocol.stack(protocol.Operation.STOP)
+        protocol.stack(protocol.CommandKind.STOP)
 
 
 def test_only_execute_steps_cross_the_replay_boundary():

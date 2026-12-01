@@ -6,8 +6,8 @@ import hashlib
 import threading
 from pathlib import Path
 
-from .passwords import PasswordStore
-from .sessions import LoginLimiter, Session, SessionStore
+from .passwords import AuthRole, PasswordStore
+from .sessions import LoginLimiter, Session, SessionGrant, SessionStore
 from .storage import AuthError
 
 
@@ -50,7 +50,7 @@ class AuthManager:
                     return None
             return None
 
-    def login(self, client: str, username: str, password: str) -> tuple[str, Session] | None:
+    def login(self, client: str, username: str, password: str) -> SessionGrant | None:
         if self.limiter.retry_after(client):
             return None
         with self._credential_lock:
@@ -60,22 +60,21 @@ class AuthManager:
         if authenticated is None:
             self.limiter.failed(client)
             return None
-        role, canonical_username = authenticated
         with self._credential_lock:
             setup_required = self.password_store.setup_required
             if generation != self._credential_generation or revision != self._credential_revision():
                 return None
             self.limiter.succeeded(client)
             return self.sessions.create(
-                canonical_username, role=role,
+                authenticated.username, role=authenticated.role,
                 setup_required=setup_required,
                 credential_generation=self._credential_generation,
                 credential_revision=revision,
             )
 
     def change_password(self, session: Session, current_password: str | None,
-                        new_password: str) -> tuple[str, Session]:
-        if session.role != "owner":
+                        new_password: str) -> SessionGrant:
+        if session.role is not AuthRole.OWNER:
             raise AuthError("recovery password can be changed only from the command line")
         with self._credential_lock:
             self._require_current_credentials(session)
@@ -85,8 +84,8 @@ class AuthManager:
             return self._replace_owner_session(session.username, revision)
 
     def configure_owner(self, session: Session, username: str,
-                        password: str) -> tuple[str, Session]:
-        if session.role != "recovery":
+                        password: str) -> SessionGrant:
+        if session.role is not AuthRole.RECOVERY:
             raise AuthError("only the recovery administrator can replace the owner account")
         with self._credential_lock:
             self._require_current_credentials(session)
@@ -98,11 +97,11 @@ class AuthManager:
                 or session.credential_revision != self._credential_revision()):
             raise AuthError("credentials changed; sign in again")
 
-    def _replace_owner_session(self, username: str, revision: str) -> tuple[str, Session]:
+    def _replace_owner_session(self, username: str, revision: str) -> SessionGrant:
         self._credential_generation += 1
         self.sessions.clear()
         return self.sessions.create(
-            username, role="owner",
+            username, role=AuthRole.OWNER,
             credential_generation=self._credential_generation,
             credential_revision=revision if self._persistent_sessions else None,
         )

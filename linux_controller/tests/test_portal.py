@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from pathlib import Path
 
 from aiohttp import web
@@ -6,6 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from graber.security import AuthManager, PasswordStore
 from graber.webapp.portal import ModeSupervisor, create_app, is_command_request
+from graber.webapp.supervisor import PortalMode
 
 
 PASSWORD = "correct horse battery staple"
@@ -33,6 +35,52 @@ async def login(client: TestClient, password: str = PASSWORD,
     return await response.json()
 
 
+def test_password_change_does_not_block_portal_event_loop(tmp_path, monkeypatch):
+    async def run():
+        auth = make_auth(tmp_path)
+        entered = threading.Event()
+        lookup = threading.Event()
+        release = threading.Event()
+        change = auth.password_store.change_owner_password
+        get_session = auth.get_session
+
+        def delayed_change(*args):
+            entered.set()
+            if not release.wait(4):
+                raise TimeoutError("portal event loop did not progress during credential change")
+            return change(*args)
+
+        def observed_lookup(token):
+            if entered.is_set():
+                lookup.set()
+            return get_session(token)
+
+        monkeypatch.setattr(auth.password_store, "change_owner_password", delayed_change)
+        monkeypatch.setattr(auth, "get_session", observed_lookup)
+        async with TestClient(TestServer(create_app(
+            RecordingSupervisor(tmp_path), allowed_networks=("127.0.0.0/8",), auth_manager=auth,
+        ))) as client:
+            session = await login(client)
+            changing = asyncio.create_task(client.post(
+                "/api/auth/password", headers={"X-CSRF-Token": session["csrf_token"]},
+                json={"current_password": PASSWORD, "new_password": "different long password"},
+            ))
+            checking = None
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                checking = asyncio.create_task(client.get("/api/auth/session"))
+                assert await asyncio.to_thread(lookup.wait, 2)
+                response = await asyncio.wait_for(client.get("/assets/auth.js"), timeout=1)
+                assert response.status == 200
+            finally:
+                release.set()
+                responses = await asyncio.gather(changing, *([checking] if checking else []))
+            assert responses[0].status == 200
+            assert responses[1].status == 401
+
+    asyncio.run(run())
+
+
 class RecordingSupervisor(ModeSupervisor):
     def __init__(self, tmp_path: Path):
         token_file = tmp_path / "token"
@@ -55,7 +103,7 @@ class RecordingSupervisor(ModeSupervisor):
 
 def test_mode_switch_stops_before_start_and_persists(tmp_path):
     supervisor = RecordingSupervisor(tmp_path)
-    asyncio.run(supervisor.switch("control"))
+    asyncio.run(supervisor.switch(PortalMode.CONTROL))
     assert supervisor.events == ["stop", "start:control"]
     assert supervisor.mode_file.read_text() == "control\n"
     assert supervisor.mode_file.stat().st_mode & 0o777 == 0o600
@@ -76,7 +124,7 @@ def test_portal_tracks_explicit_blind_and_group_command_routes():
 
 def test_setup_mode_switches_require_token_and_wait_for_operations(tmp_path):
     class FakeSupervisor:
-        mode = "control"
+        mode = PortalMode.CONTROL
         active_commands = 0
         internal_host = "127.0.0.1"
         internal_port = 1
@@ -157,7 +205,7 @@ def test_setup_mode_switches_require_token_and_wait_for_operations(tmp_path):
 
 def test_successful_export_switches_to_control(tmp_path):
     class FakeSupervisor:
-        mode = "setup"
+        mode = PortalMode.SETUP
         active_commands = 0
 
         def __init__(self):
@@ -210,7 +258,7 @@ def test_successful_export_switches_to_control(tmp_path):
 
 
 class StaticSupervisor:
-    mode = "control"
+    mode = PortalMode.CONTROL
     active_commands = 0
 
     def __init__(self, host="127.0.0.1", port=1):

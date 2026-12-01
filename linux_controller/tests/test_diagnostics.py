@@ -17,12 +17,24 @@ from graber.diagnostics import (
     load_jsonl_files,
     parse_time_boundary,
     select_adapter,
+    status_trials,
     summarize_operations,
 )
 
 
 def _completed(stdout: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess([], returncode, stdout, "")
+
+
+@pytest.mark.parametrize("active_scope", ["user", "system"])
+def test_status_trial_guard_rejects_a_running_controller(monkeypatch, active_scope):
+    def runner(command, **_kwargs):
+        assert command[0] == "systemctl"
+        return _completed("active\n" if command[1] == f"--{active_scope}" else "inactive\n")
+
+    monkeypatch.setattr(status_trials.subprocess, "run", runner)
+    with pytest.raises(RuntimeError, match=f"{active_scope} unit must be inactive"):
+        status_trials.require_controller_stopped()
 
 
 def test_discovers_usb_identity_independently_of_hci_number(tmp_path: Path) -> None:

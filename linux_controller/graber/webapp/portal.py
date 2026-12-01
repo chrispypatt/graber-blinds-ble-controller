@@ -11,7 +11,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from graber.security import AuthManager, PasswordStore
 from .accounts import AccountRoutes
 from .middleware import portal_middleware
-from .supervisor import ModeSupervisor
+from .supervisor import ModeSupervisor, PortalMode
 
 
 HOP_BY_HOP = {
@@ -58,7 +58,7 @@ def create_app(supervisor: ModeSupervisor, *, allowed_networks: tuple[str, ...],
 
     changing_mode = False
 
-    async def change_mode(mode: str) -> web.Response:
+    async def change_mode(mode: PortalMode) -> web.Response:
         nonlocal changing_mode
         if changing_mode or supervisor.active_commands:
             raise web.HTTPConflict(text="wait for the active portal operation to finish")
@@ -70,18 +70,18 @@ def create_app(supervisor: ModeSupervisor, *, allowed_networks: tuple[str, ...],
             changing_mode = False
 
     async def enter_setup(_request: web.Request) -> web.Response:
-        return await change_mode("setup")
+        return await change_mode(PortalMode.SETUP)
 
     async def exit_setup(_request: web.Request) -> web.Response:
         if not (supervisor.config_path.is_file() and supervisor.secrets_path.is_file()):
             raise web.HTTPConflict(text="save a controller configuration before leaving setup")
-        return await change_mode("control")
+        return await change_mode(PortalMode.CONTROL)
 
     async def proxy(request: web.Request) -> web.Response:
         nonlocal changing_mode
         if changing_mode:
             raise web.HTTPConflict(text="wait for the portal to finish switching modes")
-        exporting = supervisor.mode == "setup" and request.method == "POST" and request.path == "/api/export"
+        exporting = supervisor.mode is PortalMode.SETUP and request.method == "POST" and request.path == "/api/export"
         if exporting and supervisor.active_commands:
             raise web.HTTPConflict(text="wait for the active setup operation to finish")
         setup_operation = request.method == "POST" and (
@@ -107,10 +107,10 @@ def create_app(supervisor: ModeSupervisor, *, allowed_networks: tuple[str, ...],
                 response_headers = {key: value for key, value in upstream.headers.items()
                                     if key.lower() not in HOP_BY_HOP | PRIVATE_RESPONSE_HEADERS}
             if exporting and 200 <= status < 300:
-                await supervisor.switch("control")
+                await supervisor.switch(PortalMode.CONTROL)
                 try:
                     payload = json.loads(response_body)
-                    payload["mode"] = "control"
+                    payload["mode"] = PortalMode.CONTROL.value
                     response_body = json.dumps(payload).encode("utf-8")
                     response_headers["Content-Type"] = "application/json"
                 except (TypeError, ValueError):

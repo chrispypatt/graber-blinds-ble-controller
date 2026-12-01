@@ -36,18 +36,18 @@ max_connections = 5
 max_cold_connections = 1
 cold_start_spacing_s = 0
 
-# Illustrative shades only. Replace these blocks with the verified private
-# inventory, adding or removing shades and groups as needed.
+# Illustrative blinds only. Replace these blocks with the verified private
+# inventory, adding or removing blinds and groups as needed.
 [[blinds]]
 id = "example_single"
-name = "Example Room Shade"
+name = "Example Room Blind"
 dual_rail = false
 preferred_adapter = "external_a"
 fallback_adapters = ["external_b"]
 
 [[blinds]]
 id = "example_tdbu"
-name = "Example TDBU Shade"
+name = "Example TDBU Blind"
 dual_rail = true
 preferred_adapter = "external_b"
 fallback_adapters = ["external_a"]
@@ -64,7 +64,7 @@ partial_failure = "release_ready"
 enabled = false
 host = "mqtt.example.lan"
 port = 1883
-topic_prefix = "graber_rpi_test"
+topic_prefix = "graber_blinds"
 discovery_prefix = "homeassistant"
 client_id = "graber-rpi-controller"
 device_id = "graber_rpi_controller"

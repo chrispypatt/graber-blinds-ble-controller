@@ -10,21 +10,24 @@ from typing import Callable
 
 from graber.bluetooth.adapter_manager import AdapterManager, AdapterRuntime
 from graber.bluetooth.ble_transport import BleConnection, BleTransport, DiscoveredDevice
+from graber.bluetooth.errors import BleErrorCategory, ConnectionPhase, categorize_ble_error
 from graber.config import BlindConfig, RetryConfig
+from graber.diagnostics.events import Telemetry, TelemetryEvent
 from graber.bluetooth.protocol import (
     AUTH_CHARACTERISTIC, BATTERY_CHARACTERISTIC, BOTTOM_POSITION_CHARACTERISTIC,
-    EXECUTE_CHARACTERISTIC, TOP_POSITION_CHARACTERISTIC, Rail, auth_payload, battery_from_read,
-    build_command, parse_manufacturer_data, position_from_notification,
+    EXECUTE_CHARACTERISTIC, POSITION_CHARACTERISTICS, TOP_POSITION_CHARACTERISTIC, CommandKind,
+    Rail, auth_payload, battery_from_read, build_command, parse_manufacturer_data,
+    position_from_notification,
 )
 
 from .battery import BatteryHistory
 from .commands import (
-    BlindCommand, CommandFailure, CommandResult, CompletionUnconfirmed, Outcome, PositionState,
+    BlindCommand, CommandFailure, CommandMetrics, CommandResult, CompletionUnconfirmed,
+    ConnectionTimings, Outcome, PositionState, WriteAcknowledgement,
 )
-from .feedback import PositionFeedback
+from .feedback import CommandFeedback, PositionFeedback
 
 
-Telemetry = Callable[[str, dict[str, object]], None]
 StateListener = Callable[[str, PositionState], None]
 
 
@@ -32,6 +35,7 @@ StateListener = Callable[[str, PositionState], None]
 class _Attempt:
     connection_ready: bool = False
     effectful_write_acked: bool = False
+    feedback: CommandFeedback | None = None
 
 
 @dataclass
@@ -45,16 +49,24 @@ class _Session:
     close_task: asyncio.Task[None] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionAcquisition:
+    session: _Session
+    timings: ConnectionTimings
+
+
 class BlindController:
     def __init__(
         self, config: BlindConfig, adapters: AdapterManager, transport: BleTransport,
         retry: RetryConfig, warm_connection_s: float = 30.0,
         telemetry: Telemetry | None = None, state_listener: StateListener | None = None,
         battery_history: BatteryHistory | None = None,
+        write_ack_listener: Callable[[WriteAcknowledgement], None] | None = None,
     ) -> None:
         self.config, self._adapters, self._transport = config, adapters, transport
         self._retry, self._warm_s = retry, warm_connection_s
         self._telemetry = telemetry or (lambda _event, _fields: None)
+        self._write_ack_listener = write_ack_listener or (lambda _acknowledgement: None)
         self._state_listener = state_listener or (lambda _blind_id, _state: None)
         self.state = PositionState()
         self.battery_read_since_start = False
@@ -68,31 +80,15 @@ class BlindController:
         )
         self._closed = False
 
-    def _emit(self, event: str, **fields: object) -> None:
+    def _emit(self, event: TelemetryEvent, **fields: object) -> None:
         safe = {"blind_id": self.config.id, **fields}
         self._telemetry(event, safe)
 
     @staticmethod
-    def _error_category(error: BaseException) -> str:
-        text = f"{type(error).__name__}: {error}".casefold()
+    def _error_category(error: BaseException) -> BleErrorCategory:
         if isinstance(error, CompletionUnconfirmed):
-            return "completion_unconfirmed"
-        if isinstance(error, (TimeoutError, asyncio.TimeoutError)) or "timed out" in text:
-            return "timeout"
-        if any(marker in text for marker in (
-            "adapter not", "adapter is not", "controller unavailable",
-            "no default controller", "org.bluez.error.notready",
-        )):
-            return "adapter_unavailable"
-        if any(marker in text for marker in (
-            "disconnected", "not connected", "connection abort", "unknownobject",
-        )):
-            return "disconnected"
-        if "org.bluez" in text or "bluez" in text:
-            return "bluez"
-        if any(marker in text for marker in ("gatt", "characteristic", "services")):
-            return "gatt"
-        return "other"
+            return BleErrorCategory.COMPLETION_UNCONFIRMED
+        return categorize_ble_error(error)
 
     def observe_advertisement(self, device: DiscoveredDevice) -> None:
         parsed = parse_manufacturer_data(device.manufacturer_data, tdbu=self.config.dual_rail)
@@ -102,32 +98,31 @@ class BlindController:
             if parsed.top is not None:
                 self._feedback.update_position(Rail.TOP, parsed.top, verified=False)
 
-    def _notification(self, rail: Rail) -> Callable[[bytes], None]:
+    def _notification(self, rail: Rail, connection: BleConnection) -> Callable[[bytes], None]:
         def callback(value: bytes) -> None:
+            # Ignore samples until authentication and after dropping the session.
+            if self._session is None or self._session.connection is not connection:
+                return
             try:
                 self._feedback.update_position(rail, position_from_notification(value))
             except ValueError as exc:
-                self._emit("invalid_notification", rail=rail.value, error=str(exc))
+                self._emit(TelemetryEvent.INVALID_NOTIFICATION, rail=rail.value, error=str(exc))
         return callback
 
     async def execute(self, command: BlindCommand) -> CommandResult:
         async with self._lock:
             controller_queue_ms = max(0.0, (time.time() - command.received_at) * 1000)
-            if self._closed:
-                raise RuntimeError("blind controller is shutting down")
-            if self._session and not self._session.connection.connected:
-                await self._drop_session("stale_connection")
-            self._emit("command_received", command_id=command.id, kind=command.kind.value,
+            await self._discard_stale_session()
+            self._emit(TelemetryEvent.COMMAND_RECEIVED, command_id=command.id, kind=command.kind.value,
                        received_at=command.received_at,
                        controller_queue_ms=controller_queue_ms)
             result = CommandResult(
                 command.id, self.config.id, Outcome.RECEIVED,
                 received_at=command.received_at,
-                controller_queue_ms=controller_queue_ms,
+                metrics=CommandMetrics(controller_queue_ms=controller_queue_ms),
             )
             last_error: BaseException | None = None
-            # A warm session stays bound to its adapter; otherwise preferred/fallback order applies.
-            candidates = [self._session.adapter] if self._session else await self._adapters.candidates(self.config)
+            candidates = await self._session_candidates()
             for attempt in range(1, self._retry.attempts + 1):
                 runtime = candidates[(attempt - 1) % len(candidates)]
                 result.attempts = attempt
@@ -142,7 +137,7 @@ class BlindController:
                     result.error = str(exc)
                     result.finished_at = time.time()
                     await self._drop_session("completion_unconfirmed")
-                    self._emit("command_completion_unconfirmed", **result.telemetry_fields())
+                    self._emit(TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED, **result.telemetry_fields())
                     return result
                 except Exception as exc:
                     last_error = exc
@@ -153,7 +148,7 @@ class BlindController:
                         result.error_category = error_category
                         result.error = f"{type(exc).__name__}: {exc}"
                         result.finished_at = time.time()
-                        self._emit("command_completion_unconfirmed", **result.telemetry_fields())
+                        self._emit(TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED, **result.telemetry_fields())
                         return result
                     if attempt < self._retry.attempts:
                         await self._wait_before_retry(result, error_category)
@@ -163,36 +158,43 @@ class BlindController:
                 result.error_category = self._error_category(last_error)
             result.error = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown failure"
             result.finished_at = time.time()
-            self._emit("command_failed", **result.telemetry_fields())
+            self._emit(TelemetryEvent.COMMAND_FAILED, **result.telemetry_fields())
             return result
 
     async def _execute_attempt(
         self, command: BlindCommand, runtime: AdapterRuntime, result: CommandResult, progress: _Attempt,
     ) -> None:
-        session, timings = await self._ensure_session(runtime, command.id, result.attempts)
+        acquired = await self._ensure_session(runtime, command.id, result.attempts)
+        session = acquired.session
         progress.connection_ready = True
-        result.record_connection_timings(timings)
+        result.record_connection_timings(acquired.timings)
         session.command_count += 1
-        baseline = self._feedback.baseline()
-        result.command_ack_ms = await self._write_command(command, session, progress)
-        result.outcome = Outcome.WRITE_ACKNOWLEDGED
-        feedback_start = time.monotonic()
         try:
-            (
-                result.movement_observed, result.movement_start_ms, result.feedback_first_sample_ms,
-            ) = await self._feedback.wait_for_completion(command, baseline, session.connection)
+            result.metrics.command_ack_ms = await self._write_command(command, session, progress)
+            result.outcome = Outcome.WRITE_ACKNOWLEDGED
+            assert progress.feedback is not None
+            feedback_start = time.monotonic()
+            try:
+                feedback = await self._feedback.wait_for_completion(progress.feedback, session.connection)
+            finally:
+                result.metrics.feedback_ms = (time.monotonic() - feedback_start) * 1000
+            result.metrics.movement_observed = feedback.movement_observed
+            result.metrics.movement_start_ms = feedback.movement_start_ms
+            result.metrics.feedback_first_sample_ms = feedback.first_sample_ms
+            if not feedback.confirmed:
+                raise CompletionUnconfirmed("GATT writes acknowledged but fresh completion feedback timed out")
         finally:
-            result.feedback_ms = (time.monotonic() - feedback_start) * 1000
+            self._feedback.end_command()
         result.outcome = Outcome.COMPLETED
         result.finished_at = time.time()
         session.last_used = time.monotonic()
         self._emit(
-            "feedback_completed", command_id=command.id,
-            adapter_id=runtime.config.id, feedback_ms=result.feedback_ms,
-            feedback_first_sample_ms=result.feedback_first_sample_ms,
-            movement_observed=result.movement_observed,
+            TelemetryEvent.FEEDBACK_COMPLETED, command_id=command.id,
+            adapter_id=runtime.config.id, feedback_ms=result.metrics.feedback_ms,
+            feedback_first_sample_ms=result.metrics.feedback_first_sample_ms,
+            movement_observed=result.metrics.movement_observed,
         )
-        self._emit("command_completed", **result.telemetry_fields())
+        self._emit(TelemetryEvent.COMMAND_COMPLETED, **result.telemetry_fields())
         await self._maybe_read_battery(session, command.id)
         self._schedule_close(session)
 
@@ -200,17 +202,25 @@ class BlindController:
         started = time.monotonic()
         connection = session.connection
         steps = build_command(
-            command.kind, rail=command.rail, position=command.position, dual_rail=self.config.dual_rail,
+            command.kind, rail=command.rail,
+            position=command.preset_index if command.kind is CommandKind.PRESET else command.position,
+            dual_rail=self.config.dual_rail,
             has_execute_characteristic=connection.has_characteristic(EXECUTE_CHARACTERISTIC),
         )
         for index, step in enumerate(steps, 1):
             sent_at = time.monotonic()
+            if step.effectful and progress.feedback is None:
+                # Feedback can arrive before the write acknowledgment.
+                progress.feedback = self._feedback.begin_command(command)
             await asyncio.wait_for(connection.write(step.characteristic, step.value), self._retry.gatt_timeout_s)
             # Record the no-replay boundary before telemetry, inter-write delays, or the next write.
             if step.effectful:
                 progress.effectful_write_acked = True
+            self._write_ack_listener(WriteAcknowledgement(
+                self.config.id, command.id, index, len(steps), command.internal,
+            ))
             self._emit(
-                "gatt_write_acknowledged", command_id=command.id, step=index, steps=len(steps),
+                TelemetryEvent.GATT_WRITE_ACKNOWLEDGED, command_id=command.id, step=index, steps=len(steps),
                 adapter_id=session.adapter.config.id, write_ack_ms=(time.monotonic() - sent_at) * 1000,
                 effectful=step.effectful, internal=command.internal,
             )
@@ -220,7 +230,7 @@ class BlindController:
 
     async def _record_attempt_failure(
         self, runtime: AdapterRuntime, result: CommandResult, progress: _Attempt,
-        exc: Exception, error_category: str,
+        exc: Exception, error_category: BleErrorCategory,
     ) -> None:
         self._adapters.record_failure(runtime, exc)
         fields = {
@@ -228,55 +238,65 @@ class BlindController:
             "adapter_id": result.adapter_id, "error": f"{type(exc).__name__}: {exc}",
             "error_category": error_category,
         }
-        self._emit("command_attempt_failed", **fields, effectful_write_acked=progress.effectful_write_acked)
+        self._emit(TelemetryEvent.COMMAND_ATTEMPT_FAILED, **fields, effectful_write_acked=progress.effectful_write_acked)
         if not progress.connection_ready:
-            self._emit("connection_attempt_failed", **fields)
+            self._emit(TelemetryEvent.CONNECTION_ATTEMPT_FAILED, **fields)
         await self._drop_session("command_attempt_failed")
 
-    async def _wait_before_retry(self, result: CommandResult, error_category: str) -> None:
+    async def _wait_before_retry(self, result: CommandResult, error_category: BleErrorCategory) -> None:
         attempt = result.attempts
         delay = self._retry.backoff_s * 2 ** (attempt - 1) + random.uniform(0, self._retry.jitter_s)
         self._emit(
-            "command_retry_scheduled", command_id=result.command_id, attempt=attempt, next_attempt=attempt + 1,
+            TelemetryEvent.COMMAND_RETRY_SCHEDULED, command_id=result.command_id, attempt=attempt, next_attempt=attempt + 1,
             adapter_id=result.adapter_id, backoff_ms=delay * 1000, error_category=error_category,
         )
         await asyncio.sleep(delay)
 
-    async def prepare(self, *, command_id: str | None = None) -> str:
+    async def _discard_stale_session(self) -> None:
+        if self._closed:
+            raise RuntimeError("blind controller is shutting down")
+        if self._session and not self._session.connection.connected:
+            await self._drop_session("stale_connection")
+
+    async def _session_candidates(self) -> list[AdapterRuntime]:
+        # A warm session stays bound to its adapter; otherwise use the preferred and fallback order.
+        if self._session is not None:
+            return [self._session.adapter]
+        return await self._adapters.candidates(self.config)
+
+    async def prepare(self, *, command_id: str | None = None) -> None:
         """Prepare and authenticate a connection without issuing a movement command."""
         async with self._lock:
-            if self._closed:
-                raise RuntimeError("blind controller is shutting down")
-            if self._session and not self._session.connection.connected:
-                await self._drop_session("stale_connection")
-            candidates = [self._session.adapter] if self._session else await self._adapters.candidates(self.config)
+            await self._discard_stale_session()
+            candidates = await self._session_candidates()
             last_error: BaseException | None = None
             for attempt, runtime in enumerate(candidates, 1):
                 prepare_started = time.monotonic()
                 try:
-                    session, timings = await self._ensure_session(
+                    acquired = await self._ensure_session(
                         runtime, command_id=command_id, attempt=attempt, operation="group_prepare"
                     )
+                    session, timings = acquired.session, acquired.timings
                     session.last_used = time.monotonic()
                     self._schedule_close(session)
                     self._emit(
-                        "prepared", command_id=command_id, attempt=attempt,
+                        TelemetryEvent.PREPARED, command_id=command_id, attempt=attempt,
                         adapter_id=session.adapter.config.id,
-                        cold_queue_ms=timings.get("cold_queue_ms"),
-                        discovery_ms=timings.get("discovery_ms"),
-                        connect_ms=timings.get("connect_ms"),
-                        notify_setup_ms=timings.get("notify_setup_ms"),
-                        auth_ms=timings.get("auth_ms"),
-                        gatt_setup_ms=timings.get("gatt_setup_ms"),
-                        warm_connection=bool(timings.get("warm_connection", False)),
+                        cold_queue_ms=timings.cold_queue_ms,
+                        discovery_ms=timings.discovery_ms,
+                        connect_ms=timings.connect_ms,
+                        notify_setup_ms=timings.notify_setup_ms,
+                        auth_ms=timings.auth_ms,
+                        gatt_setup_ms=timings.gatt_setup_ms,
+                        warm_connection=bool(timings.warm_connection),
                         total_latency_ms=(time.monotonic() - prepare_started) * 1000,
                     )
-                    return runtime.config.id
+                    return
                 except Exception as exc:
                     last_error = exc
                     self._adapters.record_failure(runtime, exc)
                     self._emit(
-                        "prepare_failed", command_id=command_id, attempt=attempt,
+                        TelemetryEvent.PREPARE_FAILED, command_id=command_id, attempt=attempt,
                         adapter_id=runtime.config.id,
                         total_latency_ms=(time.monotonic() - prepare_started) * 1000,
                         error_category=self._error_category(exc),
@@ -288,49 +308,43 @@ class BlindController:
     async def refresh_status(self) -> PositionState:
         """Read current rails and battery through one bounded, non-movement session."""
         async with self._lock:
-            if self._closed:
-                raise RuntimeError("blind controller is shutting down")
-            if self._session and not self._session.connection.connected:
-                await self._drop_session("stale_connection")
-            candidates = [self._session.adapter] if self._session else await self._adapters.candidates(self.config)
+            await self._discard_stale_session()
+            candidates = await self._session_candidates()
             last_error: BaseException | None = None
             for runtime in candidates:
                 refresh_started = time.monotonic()
                 session_to_keep = self._session
                 disconnect_reason = "status_refresh_finished"
                 try:
-                    session, timings = await self._ensure_session(
+                    acquired = await self._ensure_session(
                         runtime, operation="status_refresh"
                     )
+                    session, timings = acquired.session, acquired.timings
                     rail_read_started = time.monotonic()
-                    bottom = await asyncio.wait_for(
-                        session.connection.read(BOTTOM_POSITION_CHARACTERISTIC),
-                        self._retry.gatt_timeout_s,
-                    )
-                    self._feedback.update_position(Rail.BOTTOM, position_from_notification(bottom))
-                    if self.config.dual_rail:
-                        top = await asyncio.wait_for(
-                            session.connection.read(TOP_POSITION_CHARACTERISTIC),
+                    rails = (Rail.BOTTOM, Rail.TOP) if self.config.dual_rail else (Rail.BOTTOM,)
+                    for rail in rails:
+                        value = await asyncio.wait_for(
+                            session.connection.read(POSITION_CHARACTERISTICS[rail]),
                             self._retry.gatt_timeout_s,
                         )
-                        self._feedback.update_position(Rail.TOP, position_from_notification(top))
+                        self._feedback.update_position(rail, position_from_notification(value))
                     rail_read_ms = (time.monotonic() - rail_read_started) * 1000
                     battery_read_ms: float | None = None
                     try:
                         battery_read_ms = await self._read_session_battery(session, "status_refresh")
                     except Exception as exc:
-                        self._emit("battery_read_failed", source="status_refresh",
+                        self._emit(TelemetryEvent.BATTERY_READ_FAILED, source="status_refresh",
                                    error_category=self._error_category(exc),
                                    error=f"{type(exc).__name__}: {exc}")
-                    self._emit("status_refreshed", adapter_id=runtime.config.id,
-                               battery_available=self.state.battery is not None,
-                               cold_queue_ms=timings.get("cold_queue_ms"),
-                               discovery_ms=timings.get("discovery_ms"),
-                               connect_ms=timings.get("connect_ms"),
-                               notify_setup_ms=timings.get("notify_setup_ms"),
-                               auth_ms=timings.get("auth_ms"),
-                               gatt_setup_ms=timings.get("gatt_setup_ms"),
-                               warm_connection=bool(timings.get("warm_connection", False)),
+                    self._emit(TelemetryEvent.STATUS_REFRESHED, adapter_id=runtime.config.id,
+                               battery_available=self.state.battery.accepted_percentage is not None,
+                               cold_queue_ms=timings.cold_queue_ms,
+                               discovery_ms=timings.discovery_ms,
+                               connect_ms=timings.connect_ms,
+                               notify_setup_ms=timings.notify_setup_ms,
+                               auth_ms=timings.auth_ms,
+                               gatt_setup_ms=timings.gatt_setup_ms,
+                               warm_connection=bool(timings.warm_connection),
                                rail_read_ms=rail_read_ms,
                                battery_read_ms=battery_read_ms,
                                total_latency_ms=(time.monotonic() - refresh_started) * 1000)
@@ -339,7 +353,7 @@ class BlindController:
                     last_error = exc
                     self._adapters.record_failure(runtime, exc)
                     self._emit(
-                        "status_refresh_failed", adapter_id=runtime.config.id,
+                        TelemetryEvent.STATUS_REFRESH_FAILED, adapter_id=runtime.config.id,
                         total_latency_ms=(time.monotonic() - refresh_started) * 1000,
                         error_category=self._error_category(exc),
                         error=f"{type(exc).__name__}: {exc}",
@@ -359,7 +373,7 @@ class BlindController:
 
     async def _ensure_session(self, runtime: AdapterRuntime, command_id: str | None = None,
                               attempt: int | None = None,
-                              operation: str = "command") -> tuple[_Session, dict[str, float]]:
+                              operation: str = "command") -> _SessionAcquisition:
         if self._session and self._session.connection.connected:
             # A status read borrows a warm link without extending its idle hold.
             if self._session.close_task and operation != "status_refresh":
@@ -367,86 +381,91 @@ class BlindController:
                 self._session.close_task = None
             connection_age_ms = (time.monotonic() - self._session.connected_at) * 1000
             self._emit(
-                "connection_reused", command_id=command_id, attempt=attempt,
+                TelemetryEvent.CONNECTION_REUSED, command_id=command_id, attempt=attempt,
                 adapter_id=self._session.adapter.config.id,
                 connection_age_ms=connection_age_ms, operation=operation,
             )
-            return self._session, {
-                "warm_connection": 1.0,
-                "connection_age_ms": connection_age_ms,
-            }
+            return _SessionAcquisition(self._session, ConnectionTimings(
+                warm_connection=True, connection_age_ms=connection_age_ms,
+            ))
         context = {
             "command_id": command_id, "attempt": attempt, "adapter_id": runtime.config.id,
             "operation": operation, "max_connections": runtime.config.max_connections,
             "max_cold_connections": runtime.config.max_cold_connections,
             "cold_start_spacing_s": runtime.config.cold_start_spacing_s,
         }
-        phase = "active_slot"
+        phase = ConnectionPhase.ACTIVE_SLOT
         phase_started = time.monotonic()
         if command_id is not None:
-            self._emit("connection_attempt_started", **context)
+            self._emit(TelemetryEvent.CONNECTION_ATTEMPT_STARTED, **context)
         active_slot = False
         connection: BleConnection | None = None
-        timings: dict[str, float] = {}
+        timings = ConnectionTimings()
         bluez: dict[str, object] = {}
         try:
             if runtime.resolved is None:
                 raise CommandFailure(f"adapter {runtime.config.id} is unavailable")
             await runtime.connection_slots.acquire()
             active_slot = True
-            timings["active_queue_ms"] = (time.monotonic() - phase_started) * 1000
-            phase = "cold_slot"
+            timings.active_queue_ms = (time.monotonic() - phase_started) * 1000
+            phase = ConnectionPhase.COLD_SLOT
             phase_started = time.monotonic()
             async with self._adapters.cold_connection(runtime) as cold_queue_ms:
-                timings["cold_queue_ms"] = cold_queue_ms
+                timings.cold_queue_ms = cold_queue_ms
                 if command_id is not None:
-                    self._emit("cold_connection_slot_acquired", **context, **timings)
-                phase = "discovery"
+                    self._emit(TelemetryEvent.COLD_CONNECTION_SLOT_ACQUIRED, **context, **timings.observed_fields())
+                phase = ConnectionPhase.DISCOVERY
                 phase_started = time.monotonic()
                 device = await self._transport.discover(self.config.address, runtime.resolved.device,
                                                         self._retry.connect_timeout_s)
-                timings["discovery_ms"] = (time.monotonic() - phase_started) * 1000
+                timings.discovery_ms = (time.monotonic() - phase_started) * 1000
                 self.observe_advertisement(device)
-                phase = "connect"
+                phase = ConnectionPhase.CONNECT
                 phase_started = time.monotonic()
                 connection = await self._transport.connect(device, runtime.resolved.device,
                                                             self._retry.connect_timeout_s)
-                timings["connect_ms"] = (time.monotonic() - phase_started) * 1000
+                timings.connect_ms = (time.monotonic() - phase_started) * 1000
                 bluez = getattr(connection, "connection_phase_metrics", {}) or {}
                 if command_id is not None:
                     self._emit(
-                        "connection_attempt_succeeded", **context, **timings, **bluez,
+                        TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED, **context, **timings.observed_fields(), **bluez,
                         advertisement_rssi=device.rssi,
                     )
             setup_started = time.monotonic()
             notify_started = setup_started
-            phase = "notify_bottom"
+            phase = ConnectionPhase.NOTIFY_BOTTOM
             phase_started = notify_started
             await asyncio.wait_for(
-                connection.start_notify(BOTTOM_POSITION_CHARACTERISTIC, self._notification(Rail.BOTTOM)),
+                connection.start_notify(
+                    BOTTOM_POSITION_CHARACTERISTIC, self._notification(Rail.BOTTOM, connection),
+                ),
                 self._retry.gatt_timeout_s,
             )
             if self.config.dual_rail:
-                phase = "notify_top"
+                phase = ConnectionPhase.NOTIFY_TOP
                 phase_started = time.monotonic()
                 await asyncio.wait_for(
-                    connection.start_notify(TOP_POSITION_CHARACTERISTIC, self._notification(Rail.TOP)),
+                    connection.start_notify(
+                        TOP_POSITION_CHARACTERISTIC, self._notification(Rail.TOP, connection),
+                    ),
                     self._retry.gatt_timeout_s,
                 )
-            timings["notify_setup_ms"] = (time.monotonic() - notify_started) * 1000
-            phase = "auth"
+            timings.notify_setup_ms = (time.monotonic() - notify_started) * 1000
+            phase = ConnectionPhase.AUTH
             phase_started = time.monotonic()
             await asyncio.wait_for(connection.write(AUTH_CHARACTERISTIC, auth_payload(self.config.access_code)),
                                    self._retry.gatt_timeout_s)
-            timings["auth_ms"] = (time.monotonic() - phase_started) * 1000
-            timings["gatt_setup_ms"] = (time.monotonic() - setup_started) * 1000
+            timings.auth_ms = (time.monotonic() - phase_started) * 1000
+            timings.gatt_setup_ms = (time.monotonic() - setup_started) * 1000
             self._session = _Session(connection, runtime, time.monotonic())
             self._adapters.record_success(runtime)
             self._emit(
-                "connection_ready", **context, **timings, **bluez,
+                TelemetryEvent.CONNECTION_READY, **context, **timings.observed_fields(), **bluez,
                 advertisement_rssi=device.rssi, warm_connection=False,
             )
-            return self._session, {**timings, "warm_connection": 0.0, "connection_age_ms": 0.0}
+            timings.warm_connection = False
+            timings.connection_age_ms = 0.0
+            return _SessionAcquisition(self._session, timings)
         except BaseException as exc:
             phase_elapsed_ms = (time.monotonic() - phase_started) * 1000
             if connection:
@@ -457,10 +476,10 @@ class BlindController:
             if active_slot:
                 runtime.connection_slots.release()
             self._emit(
-                "connection_phase_failed", **context, **timings,
+                TelemetryEvent.CONNECTION_PHASE_FAILED, **context, **timings.observed_fields(),
                 **(getattr(exc, "connection_phase_metrics", None) or bluez),
                 phase=phase, phase_elapsed_ms=phase_elapsed_ms,
-                error_category="cancelled" if isinstance(exc, asyncio.CancelledError) else self._error_category(exc),
+                error_category=self._error_category(exc),
             )
             raise
 
@@ -474,8 +493,8 @@ class BlindController:
         self.battery_read_since_start = True
         self.state.observe_battery(value, time.time())
         self._emit(
-            "battery_read", value=value, accepted_value=self.state.battery,
-            battery_status=self.state.battery_status, source=source,
+            TelemetryEvent.BATTERY_READ, value=value, accepted_value=self.state.battery.accepted_percentage,
+            battery_status=self.state.battery.status.value, source=source,
             battery_read_ms=duration_ms, **context,
         )
         if self._battery_history is not None:
@@ -489,7 +508,7 @@ class BlindController:
             if not self._session or not self._session.connection.connected:
                 return None
             await self._read_session_battery(self._session, "warm_connection")
-            return self.state.battery
+            return self.state.battery.accepted_percentage
 
     async def _maybe_read_battery(self, session: _Session, command_id: str) -> None:
         if session.battery_read_attempted:
@@ -501,7 +520,7 @@ class BlindController:
             await self._read_session_battery(session, "post_command", command_id=command_id)
         except Exception as exc:
             self._emit(
-                "battery_read_failed", source="post_command", command_id=command_id,
+                TelemetryEvent.BATTERY_READ_FAILED, source="post_command", command_id=command_id,
                 error_category=self._error_category(exc),
                 error=f"{type(exc).__name__}: {exc}",
             )
@@ -521,6 +540,7 @@ class BlindController:
 
     async def _drop_session(self, reason: str = "cleanup") -> None:
         session, self._session = self._session, None
+        self._feedback.reset_verified_positions()
         if not session:
             return
         if session.close_task and session.close_task is not asyncio.current_task():
@@ -530,11 +550,11 @@ class BlindController:
         except Exception as exc:
             # Disconnect is cleanup. BlueZ may already have torn down the D-Bus
             # connection; that must not replace a completed command result.
-            self._emit("disconnect_cleanup_failed", adapter_id=session.adapter.config.id,
+            self._emit(TelemetryEvent.DISCONNECT_CLEANUP_FAILED, adapter_id=session.adapter.config.id,
                        error=f"{type(exc).__name__}: {exc}")
         finally:
             session.adapter.connection_slots.release()
-            self._emit("disconnected", adapter_id=session.adapter.config.id,
+            self._emit(TelemetryEvent.DISCONNECTED, adapter_id=session.adapter.config.id,
                        reason=reason, command_count=session.command_count,
                        connection_duration_ms=(time.monotonic() - session.connected_at) * 1000)
 

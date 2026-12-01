@@ -11,15 +11,18 @@ import os
 import stat
 import tomllib
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+from .util.configuration_files import configuration_pair
 
 
 class ConfigError(ValueError):
     pass
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RetryConfig:
     attempts: int = 3
     connect_timeout_s: float = 15.0
@@ -29,7 +32,7 @@ class RetryConfig:
     jitter_s: float = 0.25
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AdapterConfig:
     id: str
     controller_address: str
@@ -40,7 +43,7 @@ class AdapterConfig:
     auto_recover_power: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BlindConfig:
     id: str
     name: str
@@ -52,17 +55,27 @@ class BlindConfig:
     battery_interval_s: float = 3600.0
 
 
-@dataclass(frozen=True)
+class GroupMode(StrEnum):
+    BEST_EFFORT = "best_effort"
+    SYNCHRONIZED = "synchronized"
+
+
+class PartialFailurePolicy(StrEnum):
+    RELEASE_READY = "release_ready"
+    ABORT = "abort"
+
+
+@dataclass(frozen=True, slots=True)
 class GroupConfig:
     id: str
     name: str
     members: tuple[str, ...]
-    mode: str = "best_effort"
+    mode: GroupMode = GroupMode.BEST_EFFORT
     prepare_timeout_s: float = 12.0
-    partial_failure: str = "release_ready"
+    partial_failure: PartialFailurePolicy = PartialFailurePolicy.RELEASE_READY
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MqttConfig:
     enabled: bool = False
     host: str = "localhost"
@@ -82,7 +95,7 @@ class MqttConfig:
     tls_insecure: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WebConfig:
     enabled: bool = False
     host: str = "0.0.0.0"
@@ -92,7 +105,7 @@ class WebConfig:
     control_token: str | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ControllerConfig:
     adapters: tuple[AdapterConfig, ...]
     blinds: tuple[BlindConfig, ...]
@@ -118,14 +131,29 @@ def _check_secret_permissions(path: Path) -> None:
         raise ConfigError(f"secret file {path} must not be accessible by group/other (use chmod 600)")
 
 
-def load_config(config_path: str | Path, secrets_path: str | Path) -> ControllerConfig:
-    config_path, secrets_path = Path(config_path), Path(secrets_path)
-    _check_secret_permissions(secrets_path)
-    with config_path.open("rb") as stream:
-        raw = tomllib.load(stream)
-    with secrets_path.open("rb") as stream:
-        secrets = tomllib.load(stream)
+@dataclass(frozen=True, slots=True)
+class ConfigDocuments:
+    config: dict[str, Any] = field(repr=False)
+    secrets: dict[str, Any] = field(repr=False)
 
+
+def read_config_pair(config_path: str | Path, secrets_path: str | Path) -> ConfigDocuments:
+    config_path, secrets_path = Path(config_path), Path(secrets_path)
+    with configuration_pair(config_path, secrets_path):
+        _check_secret_permissions(secrets_path)
+        with config_path.open("rb") as stream:
+            raw = tomllib.load(stream)
+        with secrets_path.open("rb") as stream:
+            secrets = tomllib.load(stream)
+    return ConfigDocuments(raw, secrets)
+
+
+def load_config(config_path: str | Path, secrets_path: str | Path) -> ControllerConfig:
+    documents = read_config_pair(config_path, secrets_path)
+    return parse_config(documents.config, documents.secrets)
+
+
+def parse_config(raw: dict[str, Any], secrets: dict[str, Any]) -> ControllerConfig:
     adapters = tuple(
         AdapterConfig(
             id=str(item["id"]),
@@ -163,15 +191,7 @@ def load_config(config_path: str | Path, secrets_path: str | Path) -> Controller
             fallback_adapters=tuple(item.get("fallback_adapters", ())),
             battery_interval_s=float(item.get("battery_interval_s", 3600)),
         ))
-    groups = tuple(
-        GroupConfig(
-            id=str(item["id"]), name=str(item.get("name", item["id"])),
-            members=tuple(item["members"]), mode=str(item.get("mode", "best_effort")),
-            prepare_timeout_s=float(item.get("prepare_timeout_s", 12)),
-            partial_failure=str(item.get("partial_failure", "release_ready")),
-        )
-        for item in _table_list(raw, "groups")
-    )
+    groups = tuple(_parse_group(item) for item in _table_list(raw, "groups"))
     retry_raw = raw.get("retry", {})
     retry = RetryConfig(**{k: retry_raw[k] for k in RetryConfig.__dataclass_fields__ if k in retry_raw})
     mqtt_raw = {**raw.get("mqtt", {}), **secrets.get("mqtt", {})}
@@ -188,6 +208,23 @@ def load_config(config_path: str | Path, secrets_path: str | Path) -> Controller
     )
     _validate(result)
     return result
+
+
+def _parse_group(item: dict[str, Any]) -> GroupConfig:
+    group_id = str(item["id"])
+    try:
+        mode = GroupMode(item.get("mode", GroupMode.BEST_EFFORT))
+    except ValueError:
+        raise ConfigError(f"group {group_id} has invalid mode") from None
+    try:
+        policy = PartialFailurePolicy(item.get("partial_failure", PartialFailurePolicy.RELEASE_READY))
+    except ValueError:
+        raise ConfigError(f"group {group_id} has invalid partial_failure") from None
+    return GroupConfig(
+        id=group_id, name=str(item.get("name", group_id)), members=tuple(item["members"]),
+        mode=mode, prepare_timeout_s=float(item.get("prepare_timeout_s", 12)),
+        partial_failure=policy,
+    )
 
 
 def _validate(config: ControllerConfig) -> None:
@@ -221,10 +258,6 @@ def _validate(config: ControllerConfig) -> None:
         missing = set(group.members) - blind_ids
         if missing:
             raise ConfigError(f"group {group.id} references unknown blinds: {sorted(missing)}")
-        if group.mode not in {"best_effort", "synchronized"}:
-            raise ConfigError(f"group {group.id} has invalid mode")
-        if group.partial_failure not in {"release_ready", "abort"}:
-            raise ConfigError(f"group {group.id} has invalid partial_failure")
     if config.web.enabled and config.web.host not in {"127.0.0.1", "localhost", "::1"} and not config.web.allowed_networks:
         raise ConfigError("web.allowed_networks is required when binding beyond loopback")
     if config.web.allow_live_commands and (

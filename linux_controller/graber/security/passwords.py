@@ -9,6 +9,8 @@ import json
 import re
 import secrets
 import threading
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from ..util.encoding import decode_base64url, encode_base64url
@@ -22,6 +24,17 @@ SCRYPT_DKLEN = 32
 SCRYPT_MAXMEM = 128 * 1024 * 1024
 MINIMUM_PASSWORD_LENGTH = 12
 MAXIMUM_PASSWORD_LENGTH = 256
+
+
+class AuthRole(StrEnum):
+    OWNER = "owner"
+    RECOVERY = "recovery"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedUser:
+    role: AuthRole
+    username: str
 
 
 def validate_password(password: str) -> None:
@@ -171,7 +184,7 @@ class PasswordStore:
             owner = self._record()["owner"]
             return None if owner is None else str(owner["username"])
 
-    def authenticate(self, username: str, password: str) -> tuple[str, str] | None:
+    def authenticate(self, username: str, password: str) -> AuthenticatedUser | None:
         if not 1 <= len(username) <= 64 or not 1 <= len(password) <= MAXIMUM_PASSWORD_LENGTH:
             return None
         with self._lock:
@@ -181,8 +194,8 @@ class PasswordStore:
         selected = recovery if username.casefold() == "admin" else owner
         if selected is None or not self._verify_credential(selected, username, password):
             return None
-        role = "recovery" if selected is recovery else "owner"
-        return role, str(selected["username"])
+        role = AuthRole.RECOVERY if selected is recovery else AuthRole.OWNER
+        return AuthenticatedUser(role, str(selected["username"]))
 
     def verify(self, username: str, password: str) -> bool:
         return self.authenticate(username, password) is not None
