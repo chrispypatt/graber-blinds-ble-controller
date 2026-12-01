@@ -6,10 +6,13 @@ import inspect
 import ipaddress
 import json
 import secrets
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping, Protocol
+
+from graber.control.commands import CommandIntent, CommandResult, TargetKind
+from graber.integrations.cover_actions import parse_cover_action
 
 
 class WebController(Protocol):
@@ -20,12 +23,11 @@ class WebController(Protocol):
     async def submit_command(
         self,
         target_id: str,
-        action: str,
+        intent: CommandIntent,
         *,
-        position: int | None = None,
         command_id: str,
         source: str,
-        target_type: str | None = None,
+        target_type: TargetKind,
     ) -> Any: ...
 
 
@@ -96,10 +98,10 @@ class WebControlService:
         target_id: str,
         body: Mapping[str, Any],
         *,
-        target_type: str,
+        target_type: TargetKind,
         supplied_token: str | None = None,
     ) -> Mapping[str, Any]:
-        if target_type not in {"blind", "group"}:
+        if not isinstance(target_type, TargetKind):
             raise WebRequestError("invalid target type")
         action = str(body.get("action", "")).lower()
         if action == "refresh_status":
@@ -107,7 +109,7 @@ class WebControlService:
                 supplied_token or "", self.settings.control_token
             ):
                 raise WebRequestError("invalid control token", 403)
-            if target_type != "blind":
+            if target_type is not TargetKind.BLIND:
                 raise WebRequestError(
                     "status refresh is available only for individual blinds", 400
                 )
@@ -144,8 +146,7 @@ class WebControlService:
         command_id = str(body.get("command_id") or secrets.token_hex(16))
         result = self.controller.submit_command(
             target_id,
-            action,
-            position=position,
+            parse_cover_action(action, position),
             command_id=command_id,
             source="web",
             target_type=target_type,
@@ -161,8 +162,10 @@ class WebControlService:
 
 
 def _json_value(value: Any) -> Any:
+    if isinstance(value, CommandResult):
+        return _json_value(value.api_fields())
     if is_dataclass(value):
-        return _json_value(asdict(value))
+        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Mapping):
@@ -212,7 +215,7 @@ def create_app(controller: WebController, settings: WebSettings | None = None) -
             result = await service.dispatch(
                 request.match_info["target_id"],
                 body,
-                target_type=("blind" if request.match_info["target_type"] == "blinds" else "group"),
+                target_type=(TargetKind.BLIND if request.match_info["target_type"] == "blinds" else TargetKind.GROUP),
                 supplied_token=request.headers.get("X-Graber-Control-Token"),
             )
             return web.json_response(result, status=202)

@@ -17,36 +17,32 @@ from graber.bluetooth.adapter_recovery import recover_adapter_power
 from graber.bluetooth.ble_transport import BleakTransport
 from graber.control.battery import BatteryHistory
 from graber.control.blind import BlindController
+from graber.control.commands import CommandProgress, WriteAcknowledgement
 from graber.config import config_paths_from_env, load_config
 from graber.control.dispatcher import BlindDispatcher
 from graber.control.group_controller import Controller
+from graber.diagnostics.events import TelemetryEvent
 from graber.integrations.mqtt_service import start_mqtt
-
-
-LOG = logging.getLogger("graber")
+from graber.util.logging import LOG
 
 # Even if a local config is accidentally set too low, background battery work
 # must remain low-frequency in production. Tests can inject a smaller floor.
 MINIMUM_BATTERY_REFRESH_S = 60.0
 
 
-def publish_command_lifecycle(
-    controller: Controller, event: str, fields: dict[str, object]
-) -> None:
-    """Translate BLE write telemetry into user-visible command progress."""
-    if event != "gatt_write_acknowledged" or fields.get("internal") is True:
+def publish_command_lifecycle(controller: Controller, acknowledgement: WriteAcknowledgement) -> None:
+    """Publish write progress independently of diagnostic sinks."""
+    if acknowledgement.internal:
         return
-    blind_id = fields.get("blind_id")
-    command_id = fields.get("command_id")
-    if not isinstance(blind_id, str) or not isinstance(command_id, str):
-        return
-    controller.record_lifecycle(blind_id, "write_acknowledged", command_id)
-    if fields.get("step") == fields.get("steps"):
-        controller.record_lifecycle(blind_id, "awaiting_feedback", command_id)
+    blind_id, command_id = acknowledgement.blind_id, acknowledgement.command_id
+    controller.record_lifecycle(blind_id, CommandProgress.WRITE_ACKNOWLEDGED, command_id)
+    if acknowledgement.step == acknowledgement.steps:
+        controller.record_lifecycle(blind_id, CommandProgress.AWAITING_FEEDBACK, command_id)
 
 
-def telemetry(event: str, fields: dict[str, object]) -> None:
-    LOG.info("%s %s", event, json.dumps(fields, sort_keys=True, default=str))
+def telemetry(event: TelemetryEvent, fields: dict[str, object]) -> None:
+    if LOG.isEnabledFor(logging.INFO):
+        LOG.info("%s %s", event, json.dumps(fields, sort_keys=True, default=str))
 
 
 async def refresh_battery_periodically(
@@ -65,7 +61,7 @@ async def refresh_battery_periodically(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            report("battery_refresh_failed", {
+            report(TelemetryEvent.BATTERY_REFRESH_FAILED, {
                 "blind_id": blind.config.id,
                 "error": f"{type(exc).__name__}: {exc}",
             })
@@ -80,15 +76,17 @@ async def run_service(config_path: str, secrets_path: str, *, web_override=None)
     metrics = JsonlMetricsWriter(config.metrics_path, config.metrics_max_bytes) if config.metrics_path else None
     controller: Controller | None = None
 
-    def service_telemetry(event: str, fields: dict[str, object]) -> None:
+    def service_telemetry(event: TelemetryEvent, fields: dict[str, object]) -> None:
         telemetry(event, fields)
         if metrics:
             try:
                 metrics.record(event, fields)
             except OSError as exc:
                 LOG.warning("Could not persist controller metrics: %s", type(exc).__name__)
+
+    def write_acknowledged(acknowledgement: WriteAcknowledgement) -> None:
         if controller is not None:
-            publish_command_lifecycle(controller, event, fields)
+            publish_command_lifecycle(controller, acknowledgement)
 
     manager = AdapterManager(config.adapters, resolve_configured_adapters)
     recovery_resolver = partial(resolve_configured_adapters, recover_power=recover_adapter_power)
@@ -107,7 +105,8 @@ async def run_service(config_path: str, secrets_path: str, *, web_override=None)
     for blind_config in config.blinds:
         blind = BlindController(blind_config, manager, transport, config.retry,
                                 config.warm_connection_s, telemetry=service_telemetry,
-                                state_listener=state_changed, battery_history=battery_history)
+                                state_listener=state_changed, battery_history=battery_history,
+                                write_ack_listener=write_acknowledged)
         dispatchers[blind_config.id] = BlindDispatcher(
             blind, telemetry=service_telemetry
         )
@@ -145,7 +144,7 @@ async def run_service(config_path: str, secrets_path: str, *, web_override=None)
                 if resolution_error is not None:
                     error = f"{type(resolution_error).__name__}: {resolution_error}"
                     if error != last_resolution_error:
-                        service_telemetry("advertisement_adapters_unavailable", {"error": error})
+                        service_telemetry(TelemetryEvent.ADVERTISEMENT_ADAPTERS_UNAVAILABLE, {"error": error})
                     last_resolution_error = error
                 await asyncio.sleep(5)
                 continue
@@ -158,7 +157,7 @@ async def run_service(config_path: str, secrets_path: str, *, web_override=None)
             ), return_exceptions=True)
             for adapter_id, result in zip(adapters, results):
                 if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-                    service_telemetry("advertisement_monitor_failed", {
+                    service_telemetry(TelemetryEvent.ADVERTISEMENT_MONITOR_FAILED, {
                         "adapter_id": adapter_id,
                         "error": f"{type(result).__name__}: {result}",
                     })

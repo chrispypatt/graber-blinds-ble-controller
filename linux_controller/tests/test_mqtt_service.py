@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 import paho.mqtt.client as paho
 
 from graber.config import AdapterConfig, BlindConfig, ControllerConfig, MqttConfig
-from graber.control.commands import PositionState
+from graber.control.commands import CommandProgress, PositionState
 from graber.control.group_controller import Controller
 from graber.integrations.mqtt_service import MqttService, start_mqtt
 
@@ -32,7 +32,8 @@ def test_mqtt_start_reconnect_result_and_shutdown(monkeypatch):
             tls=True, ca_certs="broker-ca.pem", username="test", password="test",
         ),
     )
-    state = PositionState(bottom=0, top=20, battery=80, updated_at=1)
+    state = PositionState(bottom=0, top=20, updated_at=1)
+    state.observe_battery(80, 1)
     dispatcher = SimpleNamespace(blind=SimpleNamespace(state=state))
     controller = Controller({"shade": dispatcher}, ())
 
@@ -64,7 +65,7 @@ def test_mqtt_start_reconnect_result_and_shutdown(monkeypatch):
         assert discovery["json_attributes_topic"] == discovery["state_topic"] == "test/blind/shade/battery"
 
         client.publish.reset_mock()
-        controller.record_lifecycle("shade", "running", "move-1")
+        controller.record_lifecycle("shade", CommandProgress.RUNNING, "move-1")
         await wait_until(lambda: "test/blind/shade/diagnostics" in published())
         messages = published()
         assert json.loads(messages["test/blind/shade/diagnostics"])["active_command_id"] == "move-1"

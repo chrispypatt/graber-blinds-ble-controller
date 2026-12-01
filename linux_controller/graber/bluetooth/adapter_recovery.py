@@ -1,13 +1,12 @@
 """Opt-in recovery for a uniquely matched USB Bluetooth controller."""
 
-import logging
 import subprocess
 import time
 from pathlib import Path
 
 from ..diagnostics.adapters import AdapterIdentity, _bluez_property, _default_runner, discover_adapters
-
-LOG = logging.getLogger("graber")
+from ..util.logging import LOG
+from .bluez import BLUEZ_ADAPTER_INTERFACE, BLUEZ_SERVICE, adapter_path
 
 
 def recover_adapter_power(adapter: AdapterIdentity) -> bool:
@@ -36,8 +35,8 @@ def recover_adapter_power(adapter: AdapterIdentity) -> bool:
                 break
             try:
                 run(
-                    "busctl", "--system", "set-property", "org.bluez",
-                    f"/org/bluez/{adapter.hci_name}", "org.bluez.Adapter1", "Powered", "b", "true",
+                    "busctl", "--system", "set-property", BLUEZ_SERVICE,
+                    adapter_path(adapter.hci_name), BLUEZ_ADAPTER_INTERFACE, "Powered", "b", "true",
                 )
                 break
             except subprocess.CalledProcessError:

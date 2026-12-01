@@ -19,10 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from graber.diagnostics import AdapterIdentity, discover_adapters, select_adapter
-from graber.bluetooth.protocol import AUTH_CHARACTERISTIC, BATTERY_CHARACTERISTIC, parse_manufacturer_data
-
-
-FIRMWARE_CHARACTERISTIC = "00002a26-0000-1000-8000-00805f9b34fb"
+from graber.bluetooth.protocol import (
+    AUTH_CHARACTERISTIC, BATTERY_CHARACTERISTIC, FIRMWARE_CHARACTERISTIC, parse_manufacturer_data,
+)
 
 
 @dataclass

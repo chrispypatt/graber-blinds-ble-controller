@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+from graber.bluetooth.protocol import CommandKind, Rail
+from graber.control.commands import CommandIntent
 from graber.integrations.mqtt_bridge import (
     BlindEntity,
     GroupEntity,
@@ -194,11 +196,8 @@ def test_valid_position_command_is_dispatched_with_generated_id():
     )
     assert accepted is True
     blind_id, action, kwargs = controller.commands[0]
-    assert (blind_id, action, kwargs["position"], kwargs["source"]) == (
-        "left",
-        "set_top_position",
-        42,
-        "mqtt",
+    assert (blind_id, action, kwargs["source"]) == (
+        "left", CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 58), "mqtt",
     )
     assert kwargs["command_id"]
     assert kwargs["target_type"] == "blind"
@@ -213,8 +212,8 @@ def test_tdbu_top_open_and_close_dispatch_explicit_blind_target():
         bridge.handle_message("test-pilot/blind/left/top/command", "CLOSE")
     )
     assert [(action, kwargs["target_type"]) for _, action, kwargs in controller.commands] == [
-        ("open_top", "blind"),
-        ("close_top", "blind"),
+        (CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 0), "blind"),
+        (CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 100), "blind"),
     ]
 
 
@@ -235,12 +234,12 @@ def test_tdbu_full_cover_routes_only_verified_full_open_close_and_stop():
         bridge.handle_message("test-pilot/blind/right/full/command", "OPEN")
     )
     assert [
-        (target, action, kwargs["position"], kwargs["target_type"])
+        (target, action.kind, action.raw_position, kwargs["target_type"])
         for target, action, kwargs in controller.commands
     ] == [
-        ("left", "open", None, "blind"),
-        ("left", "close", None, "blind"),
-        ("left", "stop", None, "blind"),
+        ("left", CommandKind.FULL_OPEN, None, "blind"),
+        ("left", CommandKind.FULL_CLOSE, None, "blind"),
+        ("left", CommandKind.STOP, None, "blind"),
     ]
 
 
@@ -252,7 +251,7 @@ def test_group_commands_are_discovered_subscribed_and_explicitly_typed():
         bridge.handle_message("test-pilot/group/living/command", "CLOSE")
     )
     target_id, action, kwargs = controller.commands[-1]
-    assert (target_id, action, kwargs["target_type"]) == ("living", "close", "group")
+    assert (target_id, action.kind, kwargs["target_type"]) == ("living", CommandKind.FULL_CLOSE, "group")
     assert not asyncio.run(
         bridge.handle_message("test-pilot/group/living/set_position", "50")
     )
@@ -276,12 +275,12 @@ def test_action_buttons_subscribe_with_qos_and_dispatch_explicit_target_types():
         "test-pilot/blind/right/action/favorite", "PRESS"
     ))
     assert [
-        (target, action, kwargs["target_type"])
+        (target, action.kind, kwargs["target_type"])
         for target, action, kwargs in controller.commands
     ] == [
-        ("left", "stack_down", "blind"),
-        ("living", "favorite", "group"),
-        ("right", "favorite", "blind"),
+        ("left", CommandKind.STACK_DOWN, "blind"),
+        ("living", CommandKind.FAVORITE, "group"),
+        ("right", CommandKind.FAVORITE, "blind"),
     ]
 
 
@@ -340,11 +339,11 @@ def test_action_topics_disambiguate_same_blind_and_group_id():
         "test/group/shared/action/stack_up", "PRESS"
     ))
     assert [
-        (target, action, kwargs["target_type"])
+        (target, action.kind, kwargs["target_type"])
         for target, action, kwargs in controller.commands
     ] == [
-        ("shared", "favorite", "blind"),
-        ("shared", "stack_up", "group"),
+        ("shared", CommandKind.FAVORITE, "blind"),
+        ("shared", CommandKind.STACK_UP, "group"),
     ]
 
 

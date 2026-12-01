@@ -14,7 +14,13 @@ import logging
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Awaitable, Callable, Mapping, Protocol
+
+from graber.bluetooth.protocol import CommandKind, Rail
+from graber.control.commands import CommandIntent, TargetKind
+
+from .cover_actions import parse_cover_action, rail_target
 
 
 LOG = logging.getLogger(__name__)
@@ -34,12 +40,11 @@ class CommandController(Protocol):
     async def submit_command(
         self,
         target_id: str,
-        action: str,
+        intent: CommandIntent,
         *,
-        position: int | None = None,
         command_id: str,
         source: str,
-        target_type: str | None = None,
+        target_type: TargetKind,
     ) -> Any: ...
 
 
@@ -65,6 +70,27 @@ class GroupEntity:
     group_id: str
     name: str
     members: tuple[str, ...] = ()
+
+
+
+class CoverOperation(StrEnum):
+    COMMAND = "command"
+    SET_POSITION = "set_position"
+
+
+@dataclass(frozen=True, slots=True)
+class CoverRoute:
+    target_id: str
+    target_type: TargetKind
+    operation: CoverOperation
+    rail: Rail | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ActionRoute:
+    target_id: str
+    target_type: TargetKind
+    kind: CommandKind
 
 
 def _slug(value: str) -> str:
@@ -94,6 +120,17 @@ class MqttBridge:
         self._mqtt_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._published_discovery_topics: set[str] = set()
         self._current_discovery_topics: set[str] | None = None
+
+    def _supported_actions(self, target: BlindEntity | GroupEntity) -> tuple[CommandKind, ...]:
+        if isinstance(target, GroupEntity):
+            if len(target.members) < 2:
+                return ()
+            tdbu = all(member in self.blinds and self.blinds[member].tdbu for member in target.members)
+        else:
+            tdbu = target.tdbu
+        if tdbu:
+            return (CommandKind.FAVORITE, CommandKind.STACK_UP, CommandKind.STACK_DOWN)
+        return (CommandKind.FAVORITE,)
 
     def command_id_for_delivery(self, topic: str, mid: int, duplicate: bool) -> str:
         key = (topic, mid)
@@ -254,15 +291,16 @@ class MqttBridge:
                     f"{self.settings.discovery_prefix}/sensor/{sensor_id}/config",
                     sensor,
                 )
+            actions = self._supported_actions(blind)
             self._publish_action_buttons(
                 "blind",
                 blind.blind_id,
                 blind.name,
-                ("favorite", "stack_up", "stack_down") if blind.tdbu else ("favorite",),
+                tuple(action.value for action in actions),
                 device,
                 availability=self._blind_availability(blind.blind_id),
             )
-            if not blind.tdbu:
+            if CommandKind.STACK_UP not in actions:
                 self._clear_stack_discovery("blind", blind.blind_id)
         for group in self.groups.values():
             if len(group.members) < 2:
@@ -283,28 +321,12 @@ class MqttBridge:
                     "optimistic": False,
                 },
             )
-            all_tdbu = bool(group.members) and all(
-                member in self.blinds and self.blinds[member].tdbu
-                for member in group.members
+            actions = self._supported_actions(group)
+            self._publish_action_buttons(
+                "group", group.group_id, group.name, tuple(action.value for action in actions),
+                device, availability_topic=self.availability_topic,
             )
-            if all_tdbu:
-                self._publish_action_buttons(
-                    "group",
-                    group.group_id,
-                    group.name,
-                    ("favorite", "stack_up", "stack_down"),
-                    device,
-                    availability_topic=self.availability_topic,
-                )
-            else:
-                self._publish_action_buttons(
-                    "group",
-                    group.group_id,
-                    group.name,
-                    ("favorite",),
-                    device,
-                    availability_topic=self.availability_topic,
-                )
+            if CommandKind.STACK_UP not in actions:
                 self._clear_stack_discovery("group", group.group_id)
         for adapter_id in self.adapters:
             entity_id = _slug(f"{self.settings.device_id}_{adapter_id}_health")
@@ -420,27 +442,13 @@ class MqttBridge:
                 )
         for group in self.groups.values():
             self.client.subscribe(self.group_command_topic(group.group_id), self.settings.qos)
-        for blind in self.blinds.values():
-            actions = ("favorite", "stack_up", "stack_down") if blind.tdbu else ("favorite",)
-            for action in actions:
-                self.client.subscribe(
-                    self.action_command_topic(blind.blind_id, "blind", action),
-                    self.settings.qos,
-                )
-        for group in self.groups.values():
-            all_tdbu = len(group.members) >= 2 and all(
-                member in self.blinds and self.blinds[member].tdbu
-                for member in group.members
-            )
-            if len(group.members) < 2:
-                actions = ()
-            else:
-                actions = ("favorite", "stack_up", "stack_down") if all_tdbu else ("favorite",)
-            for action in actions:
-                self.client.subscribe(
-                    self.action_command_topic(group.group_id, "group", action),
-                    self.settings.qos,
-                )
+        for target_type, targets in ((TargetKind.BLIND, self.blinds), (TargetKind.GROUP, self.groups)):
+            for target_id, target in targets.items():
+                for action in self._supported_actions(target):
+                    self.client.subscribe(
+                        self.action_command_topic(target_id, target_type.value, action.value),
+                        self.settings.qos,
+                    )
 
     async def handle_message(self, topic: str, payload: bytes | str, *, retained: bool = False,
                              command_id: str | None = None) -> bool:
@@ -454,92 +462,63 @@ class MqttBridge:
             return False
         text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         text = text.strip()
-        action_target = self._parse_action_topic(topic)
-        if action_target is not None:
+        action = self._parse_action_topic(topic)
+        if action is not None:
             if text.upper() != "PRESS":
                 return False
-            target_id, target_type, action = action_target
-            await self.controller.submit_command(
-                target_id,
-                action,
-                position=None,
-                command_id=command_id or uuid.uuid4().hex,
-                source="mqtt",
-                target_type=target_type,
-            )
-            return True
-        parsed = self._parse_command_topic(topic)
-        if parsed is None:
-            return False
-        target_id, target_type, rail, is_position = parsed
-        position: int | None = None
-        if is_position:
-            try:
-                position = int(text)
-            except ValueError:
-                return False
-            if not 0 <= position <= 100:
-                return False
-            action = f"set_{rail}_position"
+            route, intent = action, CommandIntent(action.kind)
         else:
-            command = text.upper()
-            if command not in {"OPEN", "CLOSE", "STOP"}:
+            route = self._parse_command_topic(topic)
+            if route is None:
                 return False
-            if command == "STOP":
-                action = "stop"
-            elif rail == "full":
-                action = command.lower()
-            elif rail == "top":
-                action = f"{command.lower()}_top"
-            elif target_type == "blind" and self.blinds[target_id].tdbu:
-                action = f"{command.lower()}_bottom"
-            else:
-                action = command.lower()
+            intent = self._command_intent(route, text)
+            if intent is None:
+                return False
         await self.controller.submit_command(
-            target_id,
-            action,
-            position=position,
-            command_id=command_id or uuid.uuid4().hex,
-            source="mqtt",
-            target_type=target_type,
+            route.target_id, intent, command_id=command_id or uuid.uuid4().hex,
+            source="mqtt", target_type=route.target_type,
         )
         return True
 
-    def _parse_action_topic(self, topic: str) -> tuple[str, str, str] | None:
+    def _command_intent(self, route: CoverRoute, text: str) -> CommandIntent | None:
+        if route.operation is CoverOperation.SET_POSITION:
+            assert route.rail is not None
+            try:
+                return rail_target(route.rail, int(text))
+            except ValueError:
+                return None
+        action = text.lower()
+        if action == "stop":
+            return CommandIntent(CommandKind.STOP)
+        if action not in {"open", "close"}:
+            return None
+        if route.rail is not None and self.blinds[route.target_id].tdbu:
+            return rail_target(route.rail, 100 if action == "open" else 0)
+        return parse_cover_action(action)
+
+    def _parse_action_topic(self, topic: str) -> ActionRoute | None:
         prefix = f"{self.settings.topic_prefix}/"
         if not topic.startswith(prefix):
             return None
         parts = topic[len(prefix) :].split("/")
         if len(parts) != 4 or parts[0] not in {"blind", "group"} or parts[2] != "action":
             return None
-        target_type, target_id, _, action = parts
-        if target_type == "blind":
-            target = self.blinds.get(target_id)
-            allowed = {"favorite", "stack_up", "stack_down"} if target and target.tdbu else {"favorite"}
-            if target is None or action not in allowed:
-                return None
-        else:
-            group = self.groups.get(target_id)
-            if group is None:
-                return None
-            if len(group.members) < 2:
-                return None
-            all_tdbu = all(
-                member in self.blinds and self.blinds[member].tdbu
-                for member in group.members
-            )
-            allowed = {"favorite", "stack_up", "stack_down"} if all_tdbu else {"favorite"}
-            if action not in allowed:
-                return None
-        return target_id, target_type, action
+        target_type, target_id = TargetKind(parts[0]), parts[1]
+        targets = self.blinds if target_type is TargetKind.BLIND else self.groups
+        target = targets.get(target_id)
+        if target is not None:
+            for kind in self._supported_actions(target):
+                if kind.value == parts[3]:
+                    return ActionRoute(target_id, target_type, kind)
+        return None
 
-    def _parse_command_topic(self, topic: str) -> tuple[str, str, str, bool] | None:
+    def _parse_command_topic(self, topic: str) -> CoverRoute | None:
         group_prefix = f"{self.settings.topic_prefix}/group/"
         if topic.startswith(group_prefix):
             parts = topic[len(group_prefix) :].split("/")
             if len(parts) != 2 or parts[0] not in self.groups or parts[1] != "command":
                 return None
-            return parts[0], "group", "bottom", False
+            return CoverRoute(parts[0], TargetKind.GROUP, CoverOperation.COMMAND)
         prefix = f"{self.settings.topic_prefix}/blind/"
         if not topic.startswith(prefix):
             return None
@@ -554,7 +533,9 @@ class MqttBridge:
             return None
         if rail == "full" and operation != "command":
             return None
-        return blind_id, "blind", rail, operation == "set_position"
+        return CoverRoute(
+            blind_id, TargetKind.BLIND, CoverOperation(operation), None if rail == "full" else Rail(rail),
+        )
 
     def publish_observed_state(
         self,

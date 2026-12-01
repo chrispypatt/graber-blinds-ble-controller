@@ -11,11 +11,11 @@ def test_repeated_high_to_zero_reports_preserve_level_and_its_age_until_recovery
     state.observe_battery(95, 1)
     for index in range(1, 55):
         state.observe_battery(0, index + 1)
-        assert state.battery == 95
-        assert state.battery_accepted_at == 1
-        assert state.battery_read_at == index + 1
-        assert state.battery_zero_reads == index
-        assert state.battery_status == ("zero_unconfirmed" if index == 1 else "zero_repeated")
+        assert state.battery.accepted_percentage == 95
+        assert state.battery.accepted_at == 1
+        assert state.battery.read_at == index + 1
+        assert state.battery.zero_reads == index
+        assert state.battery.status == ("zero_unconfirmed" if index == 1 else "zero_repeated")
     state.observe_battery(91, 56)
     assert state.battery_fields() == {
         "battery": 91, "battery_raw": 91, "battery_read_at": 56, "battery_accepted_at": 56,
@@ -25,18 +25,18 @@ def test_repeated_high_to_zero_reports_preserve_level_and_its_age_until_recovery
 
 def test_unknown_zero_and_low_to_empty_are_distinct():
     state = PositionState()
-    assert state.battery_status == "unread"
+    assert state.battery.status == "unread"
     state.observe_battery(0, 1)
     state.observe_battery(0, 2)
-    assert state.battery is None and state.battery_accepted_at is None
-    assert state.battery_status == "zero_repeated"
+    assert state.battery.accepted_percentage is None and state.battery.accepted_at is None
+    assert state.battery.status == "zero_repeated"
     state.observe_battery(11, 3)
     state.observe_battery(0, 4)
-    assert state.battery == 11 and state.battery_status == "zero_unconfirmed"
+    assert state.battery.accepted_percentage == 11 and state.battery.status == "zero_unconfirmed"
     state.observe_battery(10, 5)
     state.observe_battery(0, 6)
-    assert state.battery == 0 and state.battery_status == "reported"
-    assert state.battery_accepted_at == 6
+    assert state.battery.accepted_percentage == 0 and state.battery.status == "reported"
+    assert state.battery.accepted_at == 6
 
 
 def test_battery_history_survives_concurrent_blind_updates_and_preserves_observation_times(tmp_path):
@@ -61,7 +61,7 @@ def test_battery_history_survives_concurrent_blind_updates_and_preserves_observa
         assert state.updated_at is None
     replacement = PositionState()
     restored.restore("CC", replacement)
-    assert replacement.battery is None and replacement.battery_status == "unread"
+    assert replacement.battery.accepted_percentage is None and replacement.battery.status == "unread"
 
 
 def test_invalid_history_entry_does_not_supply_a_baseline(tmp_path):
@@ -72,7 +72,7 @@ def test_invalid_history_entry_does_not_supply_a_baseline(tmp_path):
     path.write_text(json.dumps({"version": 1, "blinds": {"AA": bad_record}}))
     path.chmod(0o600)
     BatteryHistory(path).restore("AA", state)
-    assert state.battery is None
+    assert state.battery.accepted_percentage is None
 
 
 def test_unsupported_history_file_is_preserved(tmp_path):

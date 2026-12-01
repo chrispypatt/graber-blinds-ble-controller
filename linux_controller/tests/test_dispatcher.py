@@ -1,8 +1,9 @@
 import asyncio
 
-from graber.control.blind import BlindCommand, CommandResult, Outcome
+from graber.control.commands import BlindCommand, CommandResult, Outcome, TargetKind
 from graber.control.dispatcher import BlindDispatcher
 from graber.control.group_controller import Controller
+from graber.integrations.cover_actions import parse_cover_action
 from graber.bluetooth.protocol import CommandKind
 
 
@@ -313,12 +314,12 @@ def test_superseded_result_does_not_hide_newer_running_stop():
         dispatcher = BlindDispatcher(blind)
         controller = Controller({"blind": dispatcher}, ())
         moving = asyncio.create_task(controller.submit_command(
-            "blind", "open", command_id="move", target_type="blind"
+            "blind", parse_cover_action("open"), command_id="move", target_type=TargetKind.BLIND
         ))
         await blind.move_started.wait()
 
         stopping = asyncio.create_task(controller.submit_command(
-            "blind", "stop", command_id="halt", target_type="blind"
+            "blind", parse_cover_action("stop"), command_id="halt", target_type=TargetKind.BLIND
         ))
         await blind.stop_started.wait()
         move_result = await moving

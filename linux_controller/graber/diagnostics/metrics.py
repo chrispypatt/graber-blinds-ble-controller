@@ -8,31 +8,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .events import TelemetryEvent
+
 
 class JsonlMetricsWriter:
     """Small bounded terminal-operation log suitable for microSD storage."""
 
     RECORDED_EVENTS = {
-        "command_received", "cold_connection_slot_acquired",
-        "connection_attempt_started", "connection_attempt_succeeded",
-        "connection_attempt_failed", "connection_ready", "connection_reused",
-        "connection_phase_failed", "prepared", "prepare_failed",
-        "gatt_write_acknowledged", "feedback_observed", "feedback_completed",
-        "movement_observed", "command_retry_scheduled", "command_completed",
-        "command_failed", "command_completion_unconfirmed", "disconnected",
-        "group_command_received", "group_member_dispatched",
-        "group_preparation_completed", "group_commands_released",
-        "group_member_completed", "group_command_completed",
-        "dispatcher_command_queued", "dispatcher_command_started",
-        "dispatcher_command_completed", "dispatcher_queue_full",
-        "dispatcher_command_duplicate",
+        TelemetryEvent.COMMAND_RECEIVED, TelemetryEvent.COLD_CONNECTION_SLOT_ACQUIRED,
+        TelemetryEvent.CONNECTION_ATTEMPT_STARTED, TelemetryEvent.CONNECTION_ATTEMPT_SUCCEEDED,
+        TelemetryEvent.CONNECTION_ATTEMPT_FAILED, TelemetryEvent.CONNECTION_READY, TelemetryEvent.CONNECTION_REUSED,
+        TelemetryEvent.CONNECTION_PHASE_FAILED, TelemetryEvent.PREPARED, TelemetryEvent.PREPARE_FAILED,
+        TelemetryEvent.GATT_WRITE_ACKNOWLEDGED, TelemetryEvent.FEEDBACK_OBSERVED, TelemetryEvent.FEEDBACK_COMPLETED,
+        TelemetryEvent.MOVEMENT_OBSERVED, TelemetryEvent.COMMAND_RETRY_SCHEDULED, TelemetryEvent.COMMAND_COMPLETED,
+        TelemetryEvent.COMMAND_FAILED, TelemetryEvent.COMMAND_COMPLETION_UNCONFIRMED, TelemetryEvent.DISCONNECTED,
+        TelemetryEvent.GROUP_COMMAND_RECEIVED, TelemetryEvent.GROUP_MEMBER_DISPATCHED,
+        TelemetryEvent.GROUP_PREPARATION_COMPLETED, TelemetryEvent.GROUP_COMMANDS_RELEASED,
+        TelemetryEvent.GROUP_MEMBER_COMPLETED, TelemetryEvent.GROUP_COMMAND_COMPLETED,
+        TelemetryEvent.DISPATCHER_COMMAND_QUEUED, TelemetryEvent.DISPATCHER_COMMAND_STARTED,
+        TelemetryEvent.DISPATCHER_COMMAND_COMPLETED, TelemetryEvent.DISPATCHER_QUEUE_FULL,
+        TelemetryEvent.DISPATCHER_COMMAND_DUPLICATE,
     }
 
     def __init__(self, path: str | Path, max_bytes: int = 2_000_000):
         self.path = Path(path)
         self.max_bytes = max_bytes
 
-    def record(self, event: str, fields: Mapping[str, Any]) -> None:
+    def record(self, event: TelemetryEvent, fields: Mapping[str, Any]) -> None:
         if event not in self.RECORDED_EVENTS:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -44,7 +46,7 @@ class JsonlMetricsWriter:
                 pass
             self.path.replace(backup)
         row = {"event": event, "recorded_at": time.time(), **fields}
-        if event == "prepare_failed":
+        if event == TelemetryEvent.PREPARE_FAILED:
             # BlueZ exception text may embed a device path. Keep the category.
             row.pop("error", None)
         with self.path.open("a", encoding="utf-8") as stream:

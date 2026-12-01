@@ -8,10 +8,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from .commands import BlindCommand, CommandResult, Outcome
-from graber.config import GroupConfig
+from .commands import BlindCommand, CommandIntent, CommandProgress, CommandResult, Outcome, PositionState, TargetKind
+from graber.config import GroupConfig, GroupMode, PartialFailurePolicy
 from graber.control.dispatcher import BlindDispatcher
-from graber.bluetooth.protocol import CommandKind, Rail, ha_to_raw_position, raw_to_ha_position
+from graber.diagnostics.events import Telemetry, TelemetryEvent
+from graber.bluetooth.protocol import CommandKind, Rail, raw_to_open_percentage
 
 
 @dataclass
@@ -29,28 +30,14 @@ class GroupResult:
         )
 
 
-def parse_action(action: str, position: int | None = None) -> tuple[CommandKind, Rail | None, int | None]:
-    aliases = {
-        "open": CommandKind.FULL_OPEN, "close": CommandKind.FULL_CLOSE,
-        "stop": CommandKind.STOP, "favorite": CommandKind.FAVORITE,
-        "stack_up": CommandKind.STACK_UP, "stack_down": CommandKind.STACK_DOWN,
+def _position_fields(state: PositionState) -> dict[str, object]:
+    return {
+        "bottom": state.bottom,
+        "top": raw_to_open_percentage(Rail.TOP, state.top) if state.top is not None else None,
+        **state.battery_fields(),
+        "rssi": state.rssi,
+        "updated_at": state.updated_at,
     }
-    if action in aliases:
-        return aliases[action], None, None
-    if action in {"open_bottom", "close_bottom"}:
-        value = 100 if action == "open_bottom" else 0
-        return CommandKind.SET_POSITION, Rail.BOTTOM, value
-    if action in {"open_top", "close_top"}:
-        ha_position = 100 if action == "open_top" else 0
-        return CommandKind.SET_POSITION, Rail.TOP, ha_to_raw_position(Rail.TOP, ha_position)
-    if action in {"set_bottom", "set_top", "set_position", "set_bottom_position", "set_top_position"}:
-        if position is None or not 0 <= int(position) <= 100:
-            raise ValueError("position must be from 0 through 100")
-        rail = Rail.TOP if action in {"set_top", "set_top_position"} else Rail.BOTTOM
-        return CommandKind.SET_POSITION, rail, ha_to_raw_position(rail, int(position))
-    if action.startswith("preset_"):
-        return CommandKind.PRESET, None, int(action.removeprefix("preset_"))
-    raise ValueError(f"unsupported action {action!r}")
 
 
 class Controller:
@@ -58,7 +45,7 @@ class Controller:
 
     def __init__(self, dispatchers: dict[str, BlindDispatcher], groups: tuple[GroupConfig, ...],
                  adapter_health_provider: Callable[[], Mapping[str, object]] | None = None,
-                 telemetry: Callable[[str, dict[str, object]], None] | None = None):
+                 telemetry: Telemetry | None = None):
         self.dispatchers = dispatchers
         self.groups = {item.id: item for item in groups}
         self._diagnostics = {
@@ -84,10 +71,10 @@ class Controller:
     def diagnostics_for(self, blind_id: str) -> dict[str, object]:
         return dict(self._diagnostics[blind_id])
 
-    def record_lifecycle(self, blind_id: str, status: str, command_id: str) -> None:
+    def record_lifecycle(self, blind_id: str, status: CommandProgress, command_id: str) -> None:
         """Publish non-terminal command progress without changing retry semantics."""
         diagnostic = self._diagnostics[blind_id]
-        diagnostic["last_command_status"] = status
+        diagnostic["last_command_status"] = status.value
         diagnostic["active_command_id"] = command_id
         if self._result_listener:
             self._result_listener(blind_id, dict(diagnostic))
@@ -99,13 +86,7 @@ class Controller:
             raise ValueError("status refresh is available only for individual blinds")
         else:
             raise KeyError(f"unknown blind {target_id}")
-        return {
-            "bottom": state.bottom,
-            "top": (raw_to_ha_position(Rail.TOP, state.top) if state.top is not None else None),
-            **state.battery_fields(),
-            "rssi": state.rssi,
-            "updated_at": state.updated_at,
-        }
+        return _position_fields(state)
 
     def _record_result(self, result: CommandResult) -> None:
         diagnostic = self._diagnostics[result.blind_id]
@@ -120,50 +101,37 @@ class Controller:
         superseded = bool(result.error and result.error.startswith("superseded by stop command"))
         if result.outcome in {Outcome.FAILED, Outcome.COMPLETION_UNCONFIRMED} and not superseded:
             diagnostic["connection_failures"] = int(diagnostic["connection_failures"]) + (
-                1 if result.connect_ms is None else 0
+                1 if result.metrics.connection.connect_ms is None else 0
             )
         if self._result_listener:
             self._result_listener(result.blind_id, dict(diagnostic))
 
-    async def submit_command(self, target_id: str, action: str, position: int | None = None,
-                             command_id: str | None = None, source: str = "internal",
-                             target_type: str | None = None) -> CommandResult | GroupResult:
-        if target_type not in {None, "blind", "group"}:
+    async def submit_command(
+        self, target_id: str, intent: CommandIntent, *, target_type: TargetKind,
+        command_id: str | None = None, source: str = "internal",
+    ) -> CommandResult | GroupResult:
+        if not isinstance(target_type, TargetKind):
             raise ValueError(f"invalid target type {target_type!r}")
         command_id = command_id or uuid.uuid4().hex
-        kind, rail, raw_position = parse_action(action, position)
-        use_blind = target_type == "blind" or (
-            target_type is None and target_id in self.dispatchers
-        )
-        if use_blind:
-            if target_id not in self.dispatchers:
+        needs_tdbu = self._requires_tdbu(intent.kind, intent.rail)
+        if target_type is TargetKind.BLIND:
+            dispatcher = self.dispatchers.get(target_id)
+            if dispatcher is None:
                 raise KeyError(f"unknown blind {target_id}")
-            if (
-                self._requires_tdbu(kind, rail)
-                and not self.dispatchers[target_id].blind.config.dual_rail
-            ):
-                raise ValueError(f"{action} requires a TDBU blind")
-            result = await self.dispatchers[target_id].submit(
-                BlindCommand(command_id, kind, rail, raw_position, time.time())
-            )
+            if needs_tdbu and not dispatcher.blind.config.dual_rail:
+                raise ValueError(f"{intent.kind.value} requires a TDBU blind")
+            result = await dispatcher.submit(intent.bind(command_id))
             self._record_result(result)
             return result
-        if target_id not in self.groups:
-            if target_type == "group":
-                raise KeyError(f"unknown group {target_id}")
-            raise KeyError(f"unknown blind/group {target_id}")
-        members = [
-            self.dispatchers[item]
-            for item in self.groups[target_id].members
-            if item in self.dispatchers
-        ]
-        if self._requires_tdbu(kind, rail) and any(
-            not item.blind.config.dual_rail for item in members
+        group = self.groups.get(target_id)
+        if group is None:
+            raise KeyError(f"unknown group {target_id}")
+        if needs_tdbu and any(
+            not self.dispatchers[member].blind.config.dual_rail
+            for member in group.members if member in self.dispatchers
         ):
-            raise ValueError(f"{action} requires an all-TDBU group")
-        result = await self._group(
-            self.groups[target_id], command_id, kind, rail, raw_position, source
-        )
+            raise ValueError(f"{intent.kind.value} requires an all-TDBU group")
+        result = await self._group(group, command_id, intent, source)
         for member_result in result.results.values():
             self._record_result(member_result)
         return result
@@ -176,11 +144,12 @@ class Controller:
             CommandKind.STACK_DOWN,
         }
 
-    async def _group(self, group: GroupConfig, command_id: str, kind: CommandKind,
-                     rail: Rail | None, position: int | None, source: str) -> GroupResult:
+    async def _group(self, group: GroupConfig, command_id: str, intent: CommandIntent,
+                     source: str) -> GroupResult:
+        kind = intent.kind
         started = time.monotonic()
         members = [item for item in group.members if item in self.dispatchers]
-        self._telemetry("group_command_received", {
+        self._telemetry(TelemetryEvent.GROUP_COMMAND_RECEIVED, {
             "command_id": command_id, "group_id": group.id, "source": source,
             "mode": group.mode, "kind": kind.value, "member_count": len(members),
         })
@@ -190,11 +159,11 @@ class Controller:
         prepared_generations: dict[str, int] = {}
 
         def member_command(blind_id: str) -> BlindCommand:
-            return BlindCommand(f"{command_id}:{blind_id}", kind, rail, position, time.time())
+            return intent.bind(f"{command_id}:{blind_id}")
 
         # STOP is an interrupt, not a synchronized movement. Preparing every
         # member first would delay it behind the operations it must supersede.
-        if group.mode == "synchronized" and kind is not CommandKind.STOP:
+        if group.mode is GroupMode.SYNCHRONIZED and kind is not CommandKind.STOP:
             deferred_members: list[str] = []
             member_stops: dict[str, asyncio.Future[CommandResult]] = {}
             release_deferred = False
@@ -210,7 +179,7 @@ class Controller:
                         member_stops[blind_id] = admission.stop
                     if admission.result is not None:
                         early[blind_id] = admission.result
-                        self._telemetry("group_member_dispatched", {
+                        self._telemetry(TelemetryEvent.GROUP_MEMBER_DISPATCHED, {
                             "command_id": command_id, "group_id": group.id, "blind_id": blind_id,
                             "dispatch_offset_ms": (time.monotonic() - started) * 1000,
                             "before_preparation": True,
@@ -218,6 +187,7 @@ class Controller:
                     else:
                         prepared_generations[blind_id] = admission.generation
                 waiting = [item for item in members if item not in early]
+                prepared_members: set[str] = set()
 
                 async def prepare(blind_id: str) -> None:
                     try:
@@ -226,6 +196,8 @@ class Controller:
                         )
                     except Exception as exc:
                         preparation_errors[blind_id] = f"{type(exc).__name__}: {exc}"
+                    else:
+                        prepared_members.add(blind_id)
 
                 async def confirm_stop(blind_id: str, future: asyncio.Future[CommandResult]) -> None:
                     result = await asyncio.shield(future)
@@ -240,21 +212,22 @@ class Controller:
                         )
                 except TimeoutError:
                     for item in waiting:
-                        session = self.dispatchers[item].blind._session
-                        if (not session or not session.connection.connected) and item not in preparation_errors:
-                            preparation_errors[item] = "preparation deadline exceeded"
+                        # A connected session may belong to another operation
+                        # that held the blind lock through this deadline.
+                        if item not in prepared_members:
+                            preparation_errors.setdefault(item, "preparation deadline exceeded")
                     for item, future in member_stops.items():
                         if not future.done() or future.result().outcome is not Outcome.COMPLETED:
                             preparation_errors.setdefault(item, "STOP confirmation deadline exceeded")
                 ready = [item for item in waiting if item not in preparation_errors]
-                self._telemetry("group_preparation_completed", {
+                self._telemetry(TelemetryEvent.GROUP_PREPARATION_COMPLETED, {
                     "command_id": command_id, "group_id": group.id, "mode": group.mode,
                     "prepare_ms": (time.monotonic() - prepare_started) * 1000,
                     "ready_count": len(ready),
                     "preparation_failure_count": len(preparation_errors),
                     "failed_members": sorted(preparation_errors),
                 })
-                release_deferred = not preparation_errors or group.partial_failure != "abort"
+                release_deferred = not preparation_errors or group.partial_failure is not PartialFailurePolicy.ABORT
                 if not release_deferred:
                     ready = []
             finally:
@@ -265,26 +238,26 @@ class Controller:
                     )
         release_started = time.monotonic()
         dispatch_times: dict[str, float] = {}
-        self._telemetry("group_commands_released", {
+        self._telemetry(TelemetryEvent.GROUP_COMMANDS_RELEASED, {
             "command_id": command_id, "group_id": group.id, "mode": group.mode,
             "ready_count": len(ready), "elapsed_ms": (release_started - started) * 1000,
         })
-        async def run(blind_id: str) -> tuple[str, CommandResult]:
+        async def run(blind_id: str) -> CommandResult:
             if blind_id in early:
-                return blind_id, await asyncio.shield(early[blind_id])
+                return await asyncio.shield(early[blind_id])
             dispatched_at = time.monotonic()
             dispatch_times[blind_id] = dispatched_at
-            self._telemetry("group_member_dispatched", {
+            self._telemetry(TelemetryEvent.GROUP_MEMBER_DISPATCHED, {
                 "command_id": command_id, "group_id": group.id, "blind_id": blind_id,
                 "dispatch_offset_ms": (dispatched_at - release_started) * 1000,
             })
             dispatcher = self.dispatchers[blind_id]
             command = member_command(blind_id)
             if blind_id in prepared_generations:
-                return blind_id, await dispatcher.submit_prepared(
+                return await dispatcher.submit_prepared(
                     command, prepared_generations[blind_id],
                 )
-            return blind_id, await dispatcher.submit(command)
+            return await dispatcher.submit(command)
         released = [item for item in members if item in early or item in ready]
         gathered = await asyncio.gather(*(run(item) for item in released), return_exceptions=True)
         pairs = []
@@ -295,15 +268,15 @@ class Controller:
                     error=f"{type(value).__name__}: {value}",
                 )))
             else:
-                pairs.append(value)
+                pairs.append((blind_id, value))
         results = dict(pairs)
         for blind_id, member_result in results.items():
-            self._telemetry("group_member_completed", {
+            self._telemetry(TelemetryEvent.GROUP_MEMBER_COMPLETED, {
                 "command_id": command_id, "group_id": group.id, "blind_id": blind_id,
                 "outcome": member_result.outcome.value,
                 "adapter_id": member_result.adapter_id,
                 "attempts": member_result.attempts,
-                "movement_start_ms": member_result.movement_start_ms,
+                "movement_start_ms": member_result.metrics.movement_start_ms,
             })
         self._emit_group_summary(
             group, command_id, started, members, released, results, preparation_errors,
@@ -319,8 +292,8 @@ class Controller:
         release_started: float | None = None,
     ) -> None:
         movement_starts = [
-            item.movement_start_ms for item in results.values()
-            if item.movement_start_ms is not None
+            item.metrics.movement_start_ms for item in results.values()
+            if item.metrics.movement_start_ms is not None
         ]
         completed_count = sum(
             item.outcome is Outcome.COMPLETED for item in results.values()
@@ -330,7 +303,7 @@ class Controller:
             for value in (dispatch_times or {}).values()
             if release_started is not None
         ]
-        self._telemetry("group_command_completed", {
+        self._telemetry(TelemetryEvent.GROUP_COMMAND_COMPLETED, {
             "command_id": command_id, "group_id": group.id, "mode": group.mode,
             "duration_ms": (time.monotonic() - started) * 1000,
             "member_count": len(members), "released_count": len(ready),
@@ -355,10 +328,7 @@ class Controller:
             config, state = dispatcher.blind.config, dispatcher.blind.state
             blinds[blind_id] = {
                 "id": blind_id, "name": config.name, "dual_rail": config.dual_rail,
-                "bottom": state.bottom,
-                "top": (raw_to_ha_position(Rail.TOP, state.top) if state.top is not None else None),
-                **state.battery_fields(),
-                "rssi": state.rssi, "updated_at": state.updated_at,
+                **_position_fields(state),
                 **self.diagnostics_for(blind_id),
             }
         return {

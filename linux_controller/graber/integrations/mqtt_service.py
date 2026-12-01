@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from graber.bluetooth.protocol import Rail, raw_to_ha_position
+from graber.bluetooth.protocol import Rail, raw_to_open_percentage
 from graber.config import ControllerConfig, MqttConfig
 from graber.control.commands import PositionState
 from graber.control.group_controller import Controller
+from graber.diagnostics.events import Telemetry, TelemetryEvent
 
 from .mqtt_bridge import BlindEntity, GroupEntity, MqttBridge, MqttSettings, attach_paho_callbacks
 from .mqtt_outbox import MAX_PENDING, StateOutbox
@@ -68,7 +69,7 @@ class MqttService:
     def publish_state(self, blind_id: str, state: PositionState) -> None:
         if self._closed or not self.client.is_connected():
             return  # Reconnection takes a fresh snapshot from the controller.
-        top = raw_to_ha_position(Rail.TOP, state.top) if state.top is not None else None
+        top = raw_to_open_percentage(Rail.TOP, state.top) if state.top is not None else None
         battery = state.battery_fields()
         fields = {**battery, **self.controller.diagnostics_for(blind_id)}
         now = self.outbox.loop.time()
@@ -151,7 +152,7 @@ def start_mqtt(
     config: ControllerConfig,
     controller: Controller,
     adapter_health: Callable[[], Mapping[str, Mapping[str, object]]],
-    telemetry: Callable[[str, dict[str, object]], None],
+    telemetry: Telemetry,
 ) -> MqttService:
     settings = config.mqtt
     client = _create_client(settings)
@@ -172,7 +173,7 @@ def start_mqtt(
     controller.set_result_listener(service.publish_result)
     attach_paho_callbacks(
         bridge, client, asyncio.get_running_loop(),
-        error_handler=lambda exc: telemetry("mqtt_callback_failed", {"error": f"{type(exc).__name__}: {exc}"}),
+        error_handler=lambda exc: telemetry(TelemetryEvent.MQTT_CALLBACK_FAILED, {"error": f"{type(exc).__name__}: {exc}"}),
         connected_handler=service.connected, ha_online_handler=service.republish_current_state,
     )
     client.will_set(bridge.availability_topic, "offline", qos=1, retain=True)
