@@ -2,10 +2,11 @@ import asyncio
 
 import pytest
 
-from graber.control.commands import CommandResult, Outcome, PositionState
-from graber.config import GroupConfig
+from graber.control.commands import CommandIntent, CommandMetrics, CommandProgress, CommandResult, Outcome, PositionState, TargetKind
+from graber.config import GroupConfig, GroupMode, PartialFailurePolicy
 from graber.control.dispatcher import BlindDispatcher, GroupMemberAdmission
-from graber.control.group_controller import Controller, GroupResult, parse_action
+from graber.control.group_controller import Controller, GroupResult
+from graber.integrations.cover_actions import parse_cover_action
 from graber.bluetooth.protocol import CommandKind, Rail
 
 
@@ -29,7 +30,7 @@ class FakeBlind:
         self.refreshes += 1
         self.state.bottom = 31
         self.state.top = 71
-        self.state.battery = 88
+        self.state.observe_battery(88, 1)
         return self.state
 
 
@@ -61,7 +62,7 @@ def test_best_effort_failure_does_not_block_other_blinds():
     async def scenario():
         dispatchers = {"a": FakeDispatcher("a", Outcome.FAILED), "b": FakeDispatcher("b")}
         controller = Controller(dispatchers, (GroupConfig("living", "Living", ("a", "b")),))
-        result = await controller.submit_command("living", "open", command_id="group", source="test")
+        result = await controller.submit_command("living", parse_cover_action("open"), target_type=TargetKind.GROUP, command_id="group", source="test")
         assert isinstance(result, GroupResult)
         assert result.results["a"].outcome is Outcome.FAILED
         assert result.results["b"].outcome is Outcome.COMPLETED
@@ -79,7 +80,7 @@ def test_best_effort_group_telemetry_reports_dispatch_and_movement_spread():
             return CommandResult(
                 command.id, self.blind.config.id, Outcome.COMPLETED,
                 adapter_id="external", attempts=1,
-                movement_start_ms=self.movement_start_ms,
+                metrics=CommandMetrics(movement_start_ms=self.movement_start_ms),
             )
 
     async def scenario():
@@ -93,8 +94,8 @@ def test_best_effort_group_telemetry_reports_dispatch_and_movement_spread():
             telemetry=lambda event, fields: events.append((event, fields)),
         )
         result = await controller.submit_command(
-            "living", "open", command_id="group", source="mqtt",
-            target_type="group",
+            "living", parse_cover_action("open"), command_id="group", source="mqtt",
+            target_type=TargetKind.GROUP,
         )
         assert result.successful
         names = [event for event, _ in events]
@@ -121,11 +122,11 @@ def test_active_lifecycle_replaces_stale_terminal_status_and_clears_on_result():
     updates = []
     controller.set_result_listener(lambda blind_id, value: updates.append((blind_id, value)))
 
-    dispatcher.lifecycle_listener("a", "queued", "next-command")
+    dispatcher.lifecycle_listener("a", CommandProgress.QUEUED, "next-command")
     assert controller.diagnostics_for("a")["last_command_status"] == "queued"
     assert controller.diagnostics_for("a")["active_command_id"] == "next-command"
 
-    dispatcher.lifecycle_listener("a", "awaiting_feedback", "next-command")
+    dispatcher.lifecycle_listener("a", CommandProgress.AWAITING_FEEDBACK, "next-command")
     controller._record_result(CommandResult("next-command", "a", Outcome.COMPLETED))
     assert [value["last_command_status"] for _, value in updates] == [
         "queued", "awaiting_feedback", "completed",
@@ -136,9 +137,9 @@ def test_active_lifecycle_replaces_stale_terminal_status_and_clears_on_result():
 def test_synchronized_release_ready_omits_failed_preparation():
     async def scenario():
         dispatchers = {"a": FakeDispatcher("a", prepare_error="missing"), "b": FakeDispatcher("b")}
-        group = GroupConfig("living", "Living", ("a", "b"), "synchronized", 1, "release_ready")
+        group = GroupConfig("living", "Living", ("a", "b"), GroupMode.SYNCHRONIZED, 1, PartialFailurePolicy.RELEASE_READY)
         result = await Controller(dispatchers, (group,)).submit_command(
-            "living", "close", command_id="group", source="test"
+            "living", parse_cover_action("close"), target_type=TargetKind.GROUP, command_id="group", source="test"
         )
         assert set(result.results) == {"b"}
         assert "a" in result.preparation_errors
@@ -153,12 +154,12 @@ def test_synchronized_group_telemetry_reports_preparation_failure():
             "b": FakeDispatcher("b"),
         }
         group = GroupConfig(
-            "living", "Living", ("a", "b"), "synchronized", 1, "release_ready"
+            "living", "Living", ("a", "b"), GroupMode.SYNCHRONIZED, 1, PartialFailurePolicy.RELEASE_READY
         )
         await Controller(
             dispatchers, (group,),
             telemetry=lambda event, fields: events.append((event, fields)),
-        ).submit_command("living", "close", command_id="group", source="web")
+        ).submit_command("living", parse_cover_action("close"), target_type=TargetKind.GROUP, command_id="group", source="web")
         prepared = [fields for event, fields in events
                     if event == "group_preparation_completed"][0]
         assert prepared["ready_count"] == 1
@@ -173,15 +174,14 @@ def test_synchronized_group_telemetry_reports_preparation_failure():
 
 
 def test_top_home_assistant_position_is_inverted_at_boundary():
-    kind, rail, raw = parse_action("set_top_position", 80)
-    assert (kind, rail, raw) == (CommandKind.SET_POSITION, Rail.TOP, 20)
+    assert parse_cover_action("set_top_position", 80) == CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 20)
 
 
 def test_top_open_close_actions_map_to_opposite_raw_endpoints():
-    assert parse_action("open_top") == (CommandKind.SET_POSITION, Rail.TOP, 0)
-    assert parse_action("close_top") == (CommandKind.SET_POSITION, Rail.TOP, 100)
-    assert parse_action("open_bottom") == (CommandKind.SET_POSITION, Rail.BOTTOM, 100)
-    assert parse_action("close_bottom") == (CommandKind.SET_POSITION, Rail.BOTTOM, 0)
+    assert parse_cover_action("open_top") == CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 0)
+    assert parse_cover_action("close_top") == CommandIntent(CommandKind.SET_POSITION, Rail.TOP, 100)
+    assert parse_cover_action("open_bottom") == CommandIntent(CommandKind.SET_POSITION, Rail.BOTTOM, 100)
+    assert parse_cover_action("close_bottom") == CommandIntent(CommandKind.SET_POSITION, Rail.BOTTOM, 0)
 
 
 def test_snapshot_normalizes_raw_tdbu_boundaries_once():
@@ -237,19 +237,17 @@ def test_explicit_target_type_disambiguates_same_blind_and_group_id():
         controller = Controller(dispatchers, (group,))
 
         blind_result = await controller.submit_command(
-            "shared", "stop", command_id="blind", target_type="blind"
+            "shared", parse_cover_action("stop"), command_id="blind", target_type=TargetKind.BLIND
         )
         group_result = await controller.submit_command(
-            "shared", "stop", command_id="group", target_type="group"
+            "shared", parse_cover_action("stop"), command_id="group", target_type=TargetKind.GROUP
         )
-        legacy_result = await controller.submit_command(
-            "shared", "stop", command_id="legacy"
-        )
+        with pytest.raises(TypeError, match="target_type"):
+            await controller.submit_command("shared", parse_cover_action("stop"), command_id="legacy")
 
         assert isinstance(blind_result, CommandResult)
         assert isinstance(group_result, GroupResult)
-        assert isinstance(legacy_result, CommandResult)
-        assert [item.id for item in dispatchers["shared"].commands] == ["blind", "legacy"]
+        assert [item.id for item in dispatchers["shared"].commands] == ["blind"]
         assert [item.id for item in dispatchers["member"].commands] == ["group:member"]
     asyncio.run(scenario())
 
@@ -270,7 +268,7 @@ def test_tdbu_only_commands_fail_before_dispatch_for_single_rail_targets():
         ):
             try:
                 await controller.submit_command(
-                    target_id, action, target_type=target_type
+                    target_id, parse_cover_action(action), target_type=TargetKind(target_type)
                 )
             except ValueError as exc:
                 assert "TDBU" in str(exc)
@@ -280,9 +278,9 @@ def test_tdbu_only_commands_fail_before_dispatch_for_single_rail_targets():
         assert single.commands == []
         assert dual.commands == []
 
-        await controller.submit_command("single", "favorite", target_type="blind")
+        await controller.submit_command("single", parse_cover_action("favorite"), target_type=TargetKind.BLIND)
         group_result = await controller.submit_command(
-            "mixed", "favorite", target_type="group"
+            "mixed", parse_cover_action("favorite"), target_type=TargetKind.GROUP
         )
         assert single.commands[-1].kind is CommandKind.FAVORITE
         assert dual.commands[-1].kind is CommandKind.FAVORITE
@@ -297,13 +295,36 @@ def test_synchronized_group_stop_skips_readiness_preparation():
             "a": FakeDispatcher("a", prepare_error="would block stop"),
             "b": FakeDispatcher("b", prepare_error="would block stop"),
         }
-        group = GroupConfig("living", "Living", ("a", "b"), "synchronized", 10)
+        group = GroupConfig("living", "Living", ("a", "b"), GroupMode.SYNCHRONIZED, 10)
         result = await Controller(dispatchers, (group,)).submit_command(
-            "living", "stop", command_id="halt", target_type="group"
+            "living", parse_cover_action("stop"), command_id="halt", target_type=TargetKind.GROUP
         )
         assert result.successful
         assert all(item.blind.prepare_calls == 0 for item in dispatchers.values())
         assert all(item.commands[0].kind is CommandKind.STOP for item in dispatchers.values())
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("policy", ["abort", "release_ready"])
+def test_warm_member_that_misses_current_preparation_deadline_is_not_ready(policy):
+    from types import SimpleNamespace
+
+    async def scenario():
+        busy, ready = FakeDispatcher("busy"), FakeDispatcher("ready")
+        busy.blind._session = SimpleNamespace(connection=SimpleNamespace(connected=True))
+
+        async def prepare_busy(*, command_id):
+            assert command_id == "move:busy"
+            await asyncio.Event().wait()
+
+        busy.blind.prepare = prepare_busy
+        group = GroupConfig("room", "Room", ("busy", "ready"), GroupMode.SYNCHRONIZED, 0.02, PartialFailurePolicy(policy))
+        controller = Controller({"busy": busy, "ready": ready}, (group,))
+        result = await controller.submit_command("room", parse_cover_action("open"), command_id="move", target_type=TargetKind.GROUP)
+        assert result.preparation_errors == {"busy": "preparation deadline exceeded"}
+        assert not busy.commands
+        assert bool(ready.commands) == (policy == "release_ready")
+
     asyncio.run(scenario())
 
 
@@ -347,14 +368,14 @@ def test_synchronized_group_stops_busy_member_then_honors_readiness(failure):
                 raise RuntimeError("idle adapter unavailable")
 
         idle.blind.prepare = prepare_idle
-        group = GroupConfig("group", "Group", ("moving", "idle"), "synchronized", 2, "abort")
+        group = GroupConfig("group", "Group", ("moving", "idle"), GroupMode.SYNCHRONIZED, 2, PartialFailurePolicy.ABORT)
         controller = Controller({"moving": moving, "idle": idle}, (group,))
         remote = asyncio.create_task(controller.submit_command(
-            "moving", "open", command_id="remote",
+            "moving", parse_cover_action("open"), target_type=TargetKind.BLIND, command_id="remote",
         ))
         await asyncio.wait_for(moving_blind.move_started.wait(), 1)
         grouped = asyncio.create_task(controller.submit_command(
-            "group", "close", command_id="group-close",
+            "group", parse_cover_action("close"), target_type=TargetKind.GROUP, command_id="group-close",
         ))
         try:
             await asyncio.wait_for(preparing.wait(), 1)
@@ -370,7 +391,7 @@ def test_synchronized_group_stops_busy_member_then_honors_readiness(failure):
                 with pytest.raises(asyncio.CancelledError):
                     await grouped
                 assert len(moving_blind.commands) == 2
-                direct = await asyncio.wait_for(controller.submit_command("moving", "close"), 1)
+                direct = await asyncio.wait_for(controller.submit_command("moving", parse_cover_action("close"), target_type=TargetKind.BLIND), 1)
                 assert direct.outcome is Outcome.COMPLETED
                 assert [item.kind for item in moving_blind.commands] == [
                     CommandKind.FULL_OPEN, CommandKind.STOP, CommandKind.FULL_CLOSE,
@@ -418,12 +439,12 @@ def test_explicit_stop_invalidates_movement_during_synchronized_preparation():
     async def scenario():
         blind = PreparingBlind()
         dispatcher = BlindDispatcher(blind)
-        group = GroupConfig("group", "Group", ("preparing",), "synchronized", 2)
+        group = GroupConfig("group", "Group", ("preparing",), GroupMode.SYNCHRONIZED, 2)
         controller = Controller({"preparing": dispatcher}, (group,))
-        grouped = asyncio.create_task(controller.submit_command("group", "open"))
+        grouped = asyncio.create_task(controller.submit_command("group", parse_cover_action("open"), target_type=TargetKind.GROUP))
         try:
             await asyncio.wait_for(blind.preparing.wait(), 1)
-            stopped = await asyncio.wait_for(controller.submit_command("preparing", "stop"), 1)
+            stopped = await asyncio.wait_for(controller.submit_command("preparing", parse_cover_action("stop"), target_type=TargetKind.BLIND), 1)
             assert stopped.outcome is Outcome.COMPLETED
             blind.release.set()
             result = await asyncio.wait_for(grouped, 1)
@@ -455,11 +476,11 @@ def test_group_stop_is_not_serialized_behind_existing_group_job():
             {"a": dispatcher}, (GroupConfig("living", "Living", ("a",)),)
         )
         moving = asyncio.create_task(controller.submit_command(
-            "living", "open", command_id="move", target_type="group"
+            "living", parse_cover_action("open"), command_id="move", target_type=TargetKind.GROUP
         ))
         await dispatcher.started.wait()
         stopped = await asyncio.wait_for(controller.submit_command(
-            "living", "stop", command_id="halt", target_type="group"
+            "living", parse_cover_action("stop"), command_id="halt", target_type=TargetKind.GROUP
         ), 0.2)
         assert stopped.successful
         assert [item.kind for item in dispatcher.commands] == [

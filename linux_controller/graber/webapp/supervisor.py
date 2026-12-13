@@ -6,9 +6,15 @@ import asyncio
 import os
 import signal
 import sys
+from enum import StrEnum
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout
+
+
+class PortalMode(StrEnum):
+    SETUP = "setup"
+    CONTROL = "control"
 
 
 class ModeSupervisor:
@@ -23,25 +29,25 @@ class ModeSupervisor:
         self.mode_file = mode_file
         self.internal_host = internal_host
         self.internal_port = internal_port
-        self.mode = "setup"
+        self.mode = PortalMode.SETUP
         self.process: asyncio.subprocess.Process | None = None
         self.lock = asyncio.Lock()
         self.active_commands = 0
 
-    def saved_mode(self) -> str:
+    def saved_mode(self) -> PortalMode:
         try:
             value = self.mode_file.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return "setup"
-        return value if value in {"setup", "control"} else "setup"
+            return PortalMode(value)
+        except (FileNotFoundError, ValueError):
+            return PortalMode.SETUP
 
     def control_token(self) -> str:
         return self.token_file.read_text(encoding="utf-8").strip()
 
     async def start(self) -> None:
         self.mode = self.saved_mode()
-        if self.mode == "control" and not (self.config_path.exists() and self.secrets_path.exists()):
-            self.mode = "setup"
+        if self.mode is PortalMode.CONTROL and not (self.config_path.exists() and self.secrets_path.exists()):
+            self.mode = PortalMode.SETUP
         await self._start_child(self.mode)
 
     async def close(self) -> None:
@@ -55,9 +61,7 @@ class ModeSupervisor:
             if self.process is None or self.process.returncode is not None:
                 await self._start_child(self.mode)
 
-    async def switch(self, mode: str) -> None:
-        if mode not in {"setup", "control"}:
-            raise ValueError("invalid portal mode")
+    async def switch(self, mode: PortalMode) -> None:
         async with self.lock:
             if mode == self.mode and self.process is not None and self.process.returncode is None:
                 return
@@ -73,9 +77,9 @@ class ModeSupervisor:
             self.mode_file.write_text(mode + "\n", encoding="utf-8")
             os.chmod(self.mode_file, 0o600)
 
-    async def _start_child(self, mode: str) -> None:
+    async def _start_child(self, mode: PortalMode) -> None:
         environment = os.environ.copy()
-        if mode == "setup":
+        if mode is PortalMode.SETUP:
             environment.update({
                 "GRABER_SETUP_BIND_HOST": self.internal_host,
                 "GRABER_SETUP_BIND_PORT": str(self.internal_port),
@@ -96,9 +100,9 @@ class ModeSupervisor:
         self.process = await asyncio.create_subprocess_exec(*command, env=environment)
         await self._wait_ready(mode)
 
-    async def _wait_ready(self, mode: str) -> None:
+    async def _wait_ready(self, mode: PortalMode) -> None:
         deadline = asyncio.get_running_loop().time() + 20
-        headers = {"X-Graber-Control-Token": self.control_token()} if mode == "setup" else {}
+        headers = {"X-Graber-Control-Token": self.control_token()} if mode is PortalMode.SETUP else {}
         async with ClientSession(timeout=ClientTimeout(total=1)) as client:
             while asyncio.get_running_loop().time() < deadline:
                 if self.process is None or self.process.returncode is not None:

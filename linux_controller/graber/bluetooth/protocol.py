@@ -25,6 +25,7 @@ TOP_TARGET_CHARACTERISTIC = "a506fbb1-9777-4e43-aa13-67d1bab6c0a1"
 EXECUTE_CHARACTERISTIC = "bb27521d-2fd4-4187-af9f-5d0780238d7e"
 TOP_POSITION_CHARACTERISTIC = "900eeaeb-0f27-4808-809c-4026a8fd7d5a"
 BATTERY_CHARACTERISTIC = "00002a19-0000-1000-8000-00805f9b34fb"
+FIRMWARE_CHARACTERISTIC = "00002a26-0000-1000-8000-00805f9b34fb"
 
 
 class Rail(str, Enum):
@@ -32,6 +33,12 @@ class Rail(str, Enum):
 
     BOTTOM = "bottom"
     TOP = "top"
+
+
+POSITION_CHARACTERISTICS = {
+    Rail.BOTTOM: BOTTOM_POSITION_CHARACTERISTIC,
+    Rail.TOP: TOP_POSITION_CHARACTERISTIC,
+}
 
 
 class CommandKind(str, Enum):
@@ -85,22 +92,19 @@ def _position(value: int) -> int:
     return value
 
 
-def ha_to_raw_position(rail: Rail, position: int) -> int:
-    """Convert HA's open-percentage convention to the motor's raw value."""
+def open_percentage_to_raw(rail: Rail, position: int) -> int:
+    """Convert between an open percentage and a raw rail value in either direction."""
 
     value = _position(position)
     return value if rail is Rail.BOTTOM else 100 - value
 
 
-def raw_to_ha_position(rail: Rail, position: int) -> int:
-    """Convert a validated raw motor value to HA's open percentage."""
-
-    value = _position(position)
-    return value if rail is Rail.BOTTOM else 100 - value
-
-
-home_assistant_to_raw = ha_to_raw_position
-raw_to_home_assistant = raw_to_ha_position
+raw_to_open_percentage = open_percentage_to_raw
+# Preserve the existing imports for consumers of the protocol module.
+ha_to_raw_position = open_percentage_to_raw
+raw_to_ha_position = raw_to_open_percentage
+home_assistant_to_raw = open_percentage_to_raw
+raw_to_home_assistant = raw_to_open_percentage
 
 
 def set_position(rail: Rail, raw_position: int) -> tuple[WriteStep, ...]:

@@ -4,8 +4,10 @@ from types import SimpleNamespace
 import pytest
 
 import graber.bluetooth.ble_transport as ble_transport
+from graber.bluetooth.adapter_manager import AdapterUnavailable
 from graber.bluetooth.ble_transport import BleakConnection, BleakTransport
 from graber.bluetooth.bluez_observer import BluezConnectPhases, BluezPhaseObserver
+from graber.bluetooth.errors import BleErrorCategory, categorize_ble_error
 
 
 class FakeDevice:
@@ -35,6 +37,13 @@ class FakeScanner:
 
     async def stop(self):
         self.stopped = True
+
+    async def __aenter__(self):
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.stop()
 
     def emit(self, device=None, advertisement=None):
         self.callback(device or FakeDevice(), advertisement or FakeAdvertisement())
@@ -106,6 +115,34 @@ def test_discover_waits_for_active_monitor_instead_of_starting_another_scan():
             pass
 
     asyncio.run(scenario())
+
+
+def test_discover_without_monitor_returns_first_matching_advertisement():
+    async def scenario():
+        transport = make_transport()
+        discovery = asyncio.create_task(
+            transport.discover("11:22:33:44:55:66", "hci9", 0.2)
+        )
+        await asyncio.sleep(0)
+        scanner = FakeScanner.instances[0]
+        scanner.emit(FakeDevice("AA:BB:CC:DD:EE:FF"))
+        assert not discovery.done()
+        matching = FakeDevice()
+        scanner.emit(matching)
+        scanner.emit(FakeDevice())
+        assert (await discovery).device is matching
+        assert scanner.stopped
+
+    asyncio.run(scenario())
+
+
+def test_connection_error_category_prefers_structured_causes():
+    error = RuntimeError("characteristic unavailable")
+    error.dbus_error = "org.bluez.Error.NotReady"
+    assert categorize_ble_error(error) is BleErrorCategory.ADAPTER_UNAVAILABLE
+    assert categorize_ble_error(AdapterUnavailable("radio missing")) is BleErrorCategory.ADAPTER_UNAVAILABLE
+    assert categorize_ble_error(TimeoutError("not connected")) is BleErrorCategory.TIMEOUT
+    assert categorize_ble_error(RuntimeError("not connected")) is BleErrorCategory.DISCONNECTED
 
 
 @pytest.mark.parametrize(

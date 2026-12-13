@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 
+from graber.util.logging import LOG
 from graber.util.private_files import read_private_text, write_private_text
 
-from .commands import PositionState
-
-
-LOG = logging.getLogger("graber")
+from .commands import BatteryObservation, PositionState
 
 
 def _percentage(value: object) -> bool:
@@ -24,12 +21,33 @@ def _timestamp(value: object) -> bool:
     return type(value) in (int, float) and 0 < value < 253402300800
 
 
+def _decode_record(record: dict[str, object]) -> BatteryObservation:
+    level, raw = record["battery"], record["battery_raw"]
+    accepted_at, read_at = record["battery_accepted_at"], record["battery_read_at"]
+    zeros = record["battery_zero_reads"]
+    if not (_percentage(raw) and _timestamp(read_at)):
+        raise ValueError("invalid raw battery measurement")
+    if type(zeros) is not int or zeros < 0 or (raw == 0) != (zeros > 0):
+        raise ValueError("invalid zero streak")
+    if level is None:
+        if raw != 0 or accepted_at is not None:
+            raise ValueError("unaccepted measurement must be a zero")
+    elif not _percentage(level) or not _timestamp(accepted_at):
+        raise ValueError("invalid accepted battery measurement")
+    elif raw != level and (raw != 0 or level <= 10):
+        raise ValueError("raw and accepted levels disagree")
+    return BatteryObservation(
+        accepted_percentage=level, raw_percentage=raw, accepted_at=accepted_at,
+        read_at=read_at, zero_reads=zeros,
+    )
+
+
 class BatteryHistory:
-    """Load only battery measurements. Restoring one never marks a shade online."""
+    """Load only battery measurements. Restoring one never marks a blind online."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._records: dict[str, dict] = {}
+        self._records: dict[str, BatteryObservation] = {}
         self._writer: asyncio.Task[None] | None = None
         self._write_failed = False
         self._enabled = True
@@ -38,7 +56,11 @@ class BatteryHistory:
             if (not isinstance(saved, dict) or saved.get("version") != 1
                     or not isinstance(saved.get("blinds"), dict)):
                 raise ValueError("unsupported battery history format")
-            self._records = saved["blinds"]
+            for address, row in saved["blinds"].items():
+                try:
+                    self._records[address] = _decode_record(row)
+                except (KeyError, TypeError, ValueError):
+                    LOG.warning("Ignoring invalid stored battery observation")
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
@@ -47,39 +69,15 @@ class BatteryHistory:
             LOG.warning("Battery history unavailable (%s); using live readings", type(exc).__name__)
 
     def restore(self, address: str, state: PositionState) -> None:
-        key = address.upper()
-        if key not in self._records:
-            return
-        record = self._records[key]
-        try:
-            level, raw = record["battery"], record["battery_raw"]
-            accepted_at, read_at = record["battery_accepted_at"], record["battery_read_at"]
-            zeros = record["battery_zero_reads"]
-            if not (_percentage(raw) and _timestamp(read_at)):
-                raise ValueError
-            if type(zeros) is not int or zeros < 0 or (raw == 0) != (zeros > 0):
-                raise ValueError
-            if level is None:
-                if raw != 0 or accepted_at is not None:
-                    raise ValueError
-            elif not _percentage(level) or not _timestamp(accepted_at):
-                raise ValueError
-            elif raw != level and (raw != 0 or level <= 10):
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            LOG.warning("Ignoring invalid stored battery observation")
-            return
-        state.battery = level
-        state.battery_raw = raw
-        state.battery_read_at = read_at
-        state.battery_accepted_at = accepted_at
-        state.battery_zero_reads = zeros
+        record = self._records.get(address.upper())
+        if record is not None:
+            state.battery = record
 
     def record(self, address: str, state: PositionState) -> None:
         """Queue the latest snapshot without holding a Bluetooth connection for disk I/O."""
         if not self._enabled:
             return
-        self._records = {**self._records, address.upper(): state.battery_fields()}
+        self._records = {**self._records, address.upper(): state.battery}
         if self._writer is None:
             self._writer = asyncio.create_task(self._flush_updates(), name="battery-history")
 
@@ -92,7 +90,10 @@ class BatteryHistory:
             while True:
                 snapshot = self._records
                 try:
-                    content = json.dumps({"version": 1, "blinds": snapshot})
+                    content = json.dumps({
+                        "version": 1,
+                        "blinds": {address: record.fields() for address, record in snapshot.items()},
+                    })
                     await asyncio.to_thread(write_private_text, self.path, content)
                     self._write_failed = False
                 except (OSError, ValueError) as exc:

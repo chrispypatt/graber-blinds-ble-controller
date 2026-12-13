@@ -196,6 +196,32 @@ def test_generated_id_collision_is_rejected_on_save(tmp_path: Path):
         assert "living_left" in str(exc)
     else:
         raise AssertionError("duplicate generated id should be rejected")
+    assert session.devices[second_key].friendly_name == "Other"
+
+
+@pytest.mark.parametrize("invalid", [
+    {"preferred_adapter": "absent", "dual_rail": False},
+    {"groups": ["New Window Group", "??"]},
+    {"groups": ["New Window Group"], "access_code": "invalid"},
+])
+def test_rejected_configuration_does_not_change_the_saved_draft(tmp_path, invalid):
+    session, key = make_session(tmp_path)
+    previous = replace(session.devices[key])
+    previous_groups = dict(session.groups)
+    with pytest.raises(ValueError):
+        session.configure(key, {"name": "Renamed Blind", **invalid})
+    assert session.devices[key] == previous
+    assert session.groups == previous_groups
+
+
+def test_legacy_group_input_exports_canonical_group_membership(tmp_path):
+    session, key = make_session(tmp_path)
+    session.configure(key, {"access_code": "0123456", "group": "Window Wall"})
+    paths = session.export()
+    loaded = load_config(paths.config, paths.secrets)
+    assert [(group.id, group.members) for group in loaded.groups] == [
+        ("window_wall", ("living_left",)),
+    ]
 
 
 def test_known_credentials_prefill_by_address_but_never_reach_browser(tmp_path: Path):
@@ -561,6 +587,49 @@ def test_export_writes_valid_split_config_and_mode_0600_secrets(tmp_path: Path):
     assert loaded.groups[0].name == "Living Room"
     assert loaded.groups[1].id == "whole_house"
     assert loaded.groups[1].members == ("living_left",)
+
+
+def test_export_round_trips_unicode_blind_name(tmp_path):
+    session, key = make_session(tmp_path)
+    name = "Living 🌿 \"Left\""
+    session.configure(key, {"name": name, "access_code": "0123456"})
+    paths = session.export()
+    assert load_config(paths.config, paths.secrets).blinds[0].name == name
+
+
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_export_restores_previous_pair_after_interrupted_publication(tmp_path, monkeypatch, failure):
+    from graber.util import configuration_files
+
+    session, key = make_session(tmp_path)
+    session.configure(key, {"access_code": "0123456"})
+    paths = session.export()
+    old_config, old_secrets = paths.config.read_bytes(), paths.secrets.read_bytes()
+    session.configure(key, {"name": "Renamed Blind", "access_code": "7654321"})
+    replace_file = configuration_files.os.replace
+
+    def fail_replacing_secrets(source, target):
+        if Path(source).parent.name.startswith(".graber-config-stage-") and target == paths.secrets:
+            assert paths.config.read_bytes() != old_config
+            raise failure("injected failure after config replacement")
+        replace_file(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(configuration_files.os, "replace", fail_replacing_secrets)
+        with pytest.raises(failure):
+            session.export()
+
+    # Application failures roll back immediately. An interrupted process is
+    # recovered by the next reader before it tries to parse a mixed pair.
+    if failure is OSError:
+        assert paths.config.read_bytes() == old_config
+    else:
+        assert paths.config.read_bytes() != old_config
+    assert load_config(paths.config, paths.secrets).blinds[0].id == "living_left"
+    assert paths.config.read_bytes() == old_config
+    assert paths.secrets.read_bytes() == old_secrets
+    assert session.export() == paths
+    assert load_config(paths.config, paths.secrets).blinds[0].id == "renamed_blind"
 
 
 def test_export_omits_group_for_no_group_selection(tmp_path: Path):

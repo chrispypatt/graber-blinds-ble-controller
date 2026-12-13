@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#17211c" />
-    <title>My shades · Graber Control</title>
+    <title>My blinds · Graber Control</title>
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body class="control-page">
@@ -32,7 +32,7 @@
       <main class="page-wrap">
         <section class="hero control-hero">
           <div>
-            <h1>Shades</h1>
+            <h1>Blinds</h1>
             <p class="hero-copy" id="dashboardSummary">Loading…</p>
           </div>
         </section>
@@ -46,14 +46,14 @@
         </section>
         <section class="content-section">
           <div class="section-heading split">
-            <div><h2>All shades</h2></div>
+            <div><h2>All blinds</h2></div>
             <label class="search"
               ><span aria-hidden="true">⌕</span
               ><input
                 id="blindSearch"
                 type="search"
-                placeholder="Search shades"
-                aria-label="Search shades"
+                placeholder="Search blinds"
+                aria-label="Search blinds"
             /></label>
           </div>
           <div class="blind-grid" id="blindGrid" aria-live="polite"></div>
@@ -74,11 +74,9 @@
         </section>
       </main>
     </div>
-    <div
-      class="modal-backdrop is-hidden"
+    <dialog
+      class="modal-backdrop"
       id="accountModal"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="accountTitle"
     >
       <section class="modal-card narrow">
@@ -158,7 +156,7 @@
           </button>
         </div>
       </section>
-    </div>
+    </dialog>
     <div class="toast-region" id="toasts" aria-live="polite"></div>
     <script src="/assets/control.js" defer></script>
   </body>

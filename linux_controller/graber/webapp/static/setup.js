@@ -16,16 +16,13 @@ let state = {
   busy: false,
   allow_jog: false,
 };
-let dirty = new Set();
-let modalReturnFocus = null;
 let scanCancelled = false;
 let scanOverlayTimer = null;
 let scanMonitorActive = false;
 let adapterPollRequest = null;
 let addingAdapter = false;
-const saveTimers = new Map();
-const saveVersions = new Map();
-const savePromises = new Map();
+const drafts = new Map();
+const pendingSaves = new Map();
 
 function escapeHtml(value) {
   const entities = {
@@ -148,18 +145,6 @@ function addGroupChip(container, id, name, card, key) {
   container.append(chip);
   return true;
 }
-function openModal(selector) {
-  const modal = $(selector);
-  modalReturnFocus = document.activeElement;
-  modal.classList.remove("is-hidden");
-  modal.querySelector(".modal-close,button,a")?.focus();
-}
-function closeModal(modal) {
-  modal.classList.add("is-hidden");
-  modalReturnFocus?.focus();
-  modalReturnFocus = null;
-}
-
 async function loadState() {
   try {
     state = await api("/api/state");
@@ -182,13 +167,13 @@ function updateProgress() {
     (a) => a.powered,
   ).length;
   $("#deviceSummary").textContent = state.loaded_saved_devices
-    ? `${state.loaded_saved_devices} shades loaded from saved configuration`
+    ? `${state.loaded_saved_devices} blinds loaded from saved configuration`
     : found
       ? `${configured} of ${found} configured`
       : "Run a scan to begin.";
   $("#reviewTitle").textContent = included
-    ? `${included} shade${included === 1 ? "" : "s"} selected`
-    : "No shades selected";
+    ? `${included} blind${included === 1 ? "" : "s"} selected`
+    : "No blinds selected";
   $("#reviewCopy").textContent = `${configured} configured`;
   $("#setupReviewButton").disabled =
     !included || state.busy || addingAdapter || !state.can_export;
@@ -198,100 +183,48 @@ function updateProgress() {
 }
 
 function deviceCard(device) {
-  const card = document.createElement("article");
-  card.className = `device-card ${device.configured ? "configured" : ""}`;
+  const card = $("#deviceCardTemplate").content.firstElementChild.cloneNode(true);
+  card.classList.toggle("configured", device.configured);
   card.dataset.key = device.key;
   const bottom = device.bottom_position;
-  const shade = Math.max(8, 100 - (bottom ?? 50));
-  const topRail =
-    device.dual_rail && device.top_position != null
-      ? `<div class="position-chip">
-          <small>Top rail</small><strong>${escapeHtml(device.top_position)}%</strong>
-        </div>`
-      : "";
-  const signal =
+  card.querySelector(".device-icon").style.setProperty("--shade-height", `${Math.max(8, 100 - (bottom ?? 50))}%`);
+  card.querySelector("h3").textContent = device.name;
+  card.querySelector(".device-title p").textContent =
     device.rssi_median == null
       ? device.loaded_from_disk
         ? "Loaded from saved configuration"
         : "Signal unavailable"
-      : `${escapeHtml(device.advertised_name)} · ${Math.round(device.rssi_median)} dBm`;
-  const saveStatus = dirty.has(device.key)
+      : `${device.advertised_name} · ${Math.round(device.rssi_median)} dBm`;
+  const badge = card.querySelector(".badge");
+  badge.classList.toggle("ready", device.configured);
+  badge.textContent = device.configured ? "Configured" : "Needs setup";
+  card.querySelector("[data-rail=bottom] small").textContent = device.dual_rail ? "Bottom rail" : "Position";
+  card.querySelector("[data-rail=bottom] strong").textContent = bottom == null ? "Unknown" : `${bottom}%`;
+  const topRail = card.querySelector("[data-rail=top]");
+  if (device.dual_rail && device.top_position != null) {
+    topRail.querySelector("strong").textContent = `${device.top_position}%`;
+  } else {
+    topRail.remove();
+  }
+  const enabled = card.querySelector("[data-field=enabled]");
+  enabled.checked = device.enabled;
+  enabled.setAttribute("aria-label", `Set up ${device.name}`);
+  const dualRail = card.querySelector("[data-field=dual_rail]");
+  dualRail.checked = device.dual_rail;
+  dualRail.setAttribute("aria-label", `${device.name} is a TDBU blind`);
+  if (device.has_access_code) card.querySelector(".credential-note").remove();
+  card.querySelector(".dirty-note").textContent = drafts.has(device.key)
     ? "Unsaved changes"
-    : device.configured
-      ? "Saved"
-      : "";
-  const canIdentify =
+    : device.configured ? "Saved" : "";
+  card.querySelector(".identify").disabled = !(
     state.allow_jog &&
     device.bottom_raw != null &&
     device.has_access_code &&
     !state.busy &&
     state.adapters.some(
       (adapter) => adapter.id === device.preferred_adapter && adapter.powered,
-    );
-  card.innerHTML = `
-    <div class="card-head">
-      <div class="device-title">
-        <div class="device-icon" style="--shade-height:${shade}%"><span></span></div>
-        <div><h3>${escapeHtml(device.name)}</h3><p>${signal}</p></div>
-      </div>
-      <span class="badge ${device.configured ? "ready" : ""}">${device.configured ? "Configured" : "Needs setup"}</span>
-    </div>
-    <div class="card-position">
-      <div class="position-chip">
-        <small>${device.dual_rail ? "Bottom rail" : "Position"}</small>
-        <strong>${bottom == null ? "Unknown" : `${escapeHtml(bottom)}%`}</strong>
-      </div>
-      ${topRail}
-    </div>
-    <form class="device-form">
-      <div class="form-grid">
-        <label class="field full">
-          <span>Friendly name</span>
-          <input data-field="name" value="${escapeHtml(device.name)}" placeholder="e.g. Living Left" required>
-        </label>
-        <label class="field">
-          <span>Generated ID</span>
-          <input data-field="id" value="${escapeHtml(device.id)}" readonly>
-        </label>
-        <div class="field full">
-          <span>Groups</span>
-          <div class="group-picker">
-            <div class="group-chips" data-group-chips></div>
-            <div class="group-entry">
-              <input id="group-input-${escapeHtml(device.key)}" data-group-input role="combobox"
-                aria-autocomplete="list" aria-expanded="false"
-                aria-controls="group-menu-${escapeHtml(device.key)}"
-                placeholder="Add a group" aria-label="Add a group for ${escapeHtml(device.name)}">
-              <button class="button secondary compact browse-groups" type="button">Browse</button>
-              <button class="button secondary compact add-group" type="button">Add</button>
-            </div>
-            <div class="group-menu is-hidden" id="group-menu-${escapeHtml(device.key)}"
-              data-group-menu role="listbox"></div>
-          </div>
-        </div>
-        <label class="field full">
-          <span>Preferred Bluetooth adapter</span>
-          <select data-field="preferred_adapter"></select>
-        </label>
-        <div class="toggle-row">
-          <div class="toggle-label">
-            <label class="switch"><input data-field="enabled" type="checkbox"
-              aria-label="Set up ${escapeHtml(device.name)}" ${device.enabled ? "checked" : ""}><span></span></label>
-            <div><strong>Set up</strong></div>
-          </div>
-          <div class="toggle-label">
-            <label class="switch"><input data-field="dual_rail" type="checkbox"
-              aria-label="${escapeHtml(device.name)} is a TDBU shade" ${device.dual_rail ? "checked" : ""}><span></span></label>
-            <div><strong>TDBU</strong></div>
-          </div>
-        </div>
-        ${device.has_access_code ? "" : '<div class="credential-note">Credential required</div>'}
-        <div class="card-actions">
-          <span class="dirty-note">${saveStatus}</span>
-          <div><button class="button secondary identify" type="button" ${canIdentify ? "" : "disabled"}>Identify with jog</button></div>
-        </div>
-      </div>
-    </form>`;
+    )
+  );
   const adapterSelect = card.querySelector("[data-field=preferred_adapter]");
   setAdapterOptions(adapterSelect, device.preferred_adapter);
   adapterSelect.addEventListener("blur", () => {
@@ -307,6 +240,12 @@ function deviceCard(device) {
   const groupChips = form.querySelector("[data-group-chips]");
   const groupMenu = form.querySelector("[data-group-menu]");
   const groupPicker = form.querySelector(".group-picker");
+  name.value = device.name;
+  id.value = device.id;
+  groupInput.id = `group-input-${device.key}`;
+  groupMenu.id = `group-menu-${device.key}`;
+  groupInput.setAttribute("aria-controls", groupMenu.id);
+  groupInput.setAttribute("aria-label", `Add a group for ${device.name}`);
   (device.groups || []).forEach((groupId) =>
     addGroupChip(groupChips, groupId, groupName(groupId), card, device.key),
   );
@@ -393,36 +332,29 @@ function deviceCard(device) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (groupInput.value.trim()) addGroup();
-    saveDevice(device.key, card);
+    if (!drafts.has(device.key)) markDirty(device.key, card);
+    saveDevice(device.key);
   });
   card
     .querySelector(".identify")
     .addEventListener("click", () => identifyDevice(device, card));
   return card;
 }
-function syncDeviceDraft(key, card) {
-  const device = state.devices.find((item) => item.key === key);
-  if (!device) return;
-  const values = valuesFrom(card);
-  device.name = values.name || device.name;
-  device.groups = values.groups.map(slug);
-  device.preferred_adapter = values.preferred_adapter;
-  device.enabled = values.enabled;
-  device.dual_rail = values.dual_rail;
-}
 function markDirty(key, card) {
-  syncDeviceDraft(key, card);
-  dirty.add(key);
+  const values = valuesFrom(card);
+  const device = state.devices.find((item) => item.key === key);
+  if (device) {
+    device.name = values.name || device.name;
+    device.groups = values.groups.map(slug);
+    device.preferred_adapter = values.preferred_adapter;
+    device.enabled = values.enabled;
+    device.dual_rail = values.dual_rail;
+  }
+  const previous = drafts.get(key);
+  if (previous) clearTimeout(previous.timer);
   card.querySelector(".dirty-note").textContent = "Unsaved changes";
-  const version = (saveVersions.get(key) || 0) + 1;
-  saveVersions.set(key, version);
-  const pending = saveTimers.get(key);
-  if (pending) clearTimeout(pending.timer);
-  const timer = setTimeout(() => {
-    saveTimers.delete(key);
-    saveDevice(key, card, { version });
-  }, 400);
-  saveTimers.set(key, { timer, card });
+  const timer = setTimeout(() => saveDevice(key), 400);
+  drafts.set(key, { values, timer });
 }
 function valuesFrom(card) {
   const get = (name) => card.querySelector(`[data-field=${name}]`);
@@ -436,85 +368,79 @@ function valuesFrom(card) {
     dual_rail: get("dual_rail").checked,
   };
 }
-async function saveDevice(
-  key,
-  card,
-  { quiet = true, version = saveVersions.get(key) || 0 } = {},
-) {
-  const pending = saveTimers.get(key);
-  if (pending) {
-    clearTimeout(pending.timer);
-    saveTimers.delete(key);
-  }
-  const currentCard = () =>
-    [...document.querySelectorAll(".device-card")].find(
-      (candidate) => candidate.dataset.key === key,
-    ) || card;
-  let visible = currentCard();
-  if (visible.isConnected)
-    visible.querySelector(".dirty-note").textContent = "Saving…";
-  const request = api(`/api/devices/${key}/configure`, {
-    method: "POST",
-    body: valuesFrom(card),
-  });
-  savePromises.set(key, request);
+function saveDevice(key) {
+  const draft = drafts.get(key);
+  if (!draft) return;
+  clearTimeout(draft.timer);
+  const previous = pendingSaves.get(key);
+  if (previous?.draft === draft) return previous.promise;
+  const promise = (previous?.promise ?? Promise.resolve())
+    .then(() => writeDraft(key, draft))
+    .finally(() => {
+      if (pendingSaves.get(key)?.promise === promise) pendingSaves.delete(key);
+    });
+  pendingSaves.set(key, { draft, promise });
+  return promise;
+}
+
+async function writeDraft(key, draft) {
+  // While queued, a more recent edit may have replaced this draft.
+  if (drafts.get(key) !== draft) return;
+  const card = () => $$(".device-card").find((item) => item.dataset.key === key);
+  const note = card()?.querySelector(".dirty-note");
+  if (note) note.textContent = "Saving…";
   try {
-    const result = await request;
-    if (Array.isArray(result.groups))
-      result.groups.forEach((group) => {
-        if (!state.groups.some((item) => item.id === group.id))
-          state.groups.push(group);
-      });
-    if ((saveVersions.get(key) || 0) === version) {
-      const device = state.devices.find((item) => item.key === key);
-      if (device) Object.assign(device, result.device);
-      dirty.delete(key);
-      visible = currentCard();
-      if (visible.isConnected) {
-        visible.classList.add("configured");
-        visible.querySelector(".badge").classList.add("ready");
-        visible.querySelector(".badge").textContent = "Configured";
-        visible.querySelector(".dirty-note").textContent = "Saved";
+    const result = await api(`/api/devices/${key}/configure`, {
+      method: "POST",
+      body: draft.values,
+    });
+    if (Array.isArray(result.groups)) {
+      for (const group of result.groups) {
+        if (!state.groups.some((item) => item.id === group.id)) state.groups.push(group);
       }
-      updateProgress();
     }
-    if (!quiet) toast("Shade saved.");
-    return true;
+    if (drafts.get(key) !== draft) return;
+    const device = state.devices.find((item) => item.key === key);
+    if (device) Object.assign(device, result.device);
+    drafts.delete(key);
+    const visible = card();
+    if (visible) {
+      visible.classList.add("configured");
+      visible.querySelector(".badge").classList.add("ready");
+      visible.querySelector(".badge").textContent = "Configured";
+      visible.querySelector(".dirty-note").textContent = "Saved";
+    }
+    updateProgress();
   } catch (error) {
-    visible = currentCard();
-    if (visible.isConnected)
-      visible.querySelector(".dirty-note").textContent = "Save failed";
+    if (drafts.get(key) !== draft) return;
+    const currentNote = card()?.querySelector(".dirty-note");
+    if (currentNote) currentNote.textContent = "Save failed";
     toast(error.message, "error");
-    return false;
-  } finally {
-    if (savePromises.get(key) === request) savePromises.delete(key);
   }
 }
 async function flushSaves() {
-  const scheduled = [...saveTimers.entries()];
-  saveTimers.clear();
-  await Promise.all(
-    scheduled.map(([key, item]) => {
-      clearTimeout(item.timer);
-      return saveDevice(key, item.card, {
-        version: saveVersions.get(key) || 0,
-      });
-    }),
-  );
-  await Promise.all(
-    [...savePromises.values()].map((promise) => promise.catch(() => null)),
-  );
-  if (dirty.size) throw new Error("Some shade changes could not be saved.");
+  while (drafts.size) {
+    const batch = [...drafts.entries()];
+    await Promise.all(batch.map(([key]) => saveDevice(key)));
+    if (batch.some(([key, draft]) => drafts.get(key) === draft)) {
+      throw new Error("Some blind changes could not be saved. Review the errors and try again.");
+    }
+  }
 }
 async function identifyDevice(device, card) {
   if (
     !confirm(
-      `Jog ${device.name} by 5% and return it to its original position? Stay in the room and watch the shade.`,
+      `Jog ${device.name} by 5% and return it to its original position? Stay in the room and watch the blind.`,
     )
   )
     return;
   try {
     await flushSaves();
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  try {
     state.busy = true;
     render();
     setConnection("busy", "Jog in progress");
@@ -524,7 +450,7 @@ async function identifyDevice(device, card) {
     });
     toast(
       result.restored
-        ? "Shade identified and original position restored."
+        ? "Blind identified and original position restored."
         : "Jog completed, but restoration was not confirmed.",
       result.restored ? "success" : "error",
       6500,
@@ -560,7 +486,7 @@ function renderDevices() {
   grid.classList.toggle("is-hidden", state.devices.length === 0);
   if (state.devices.length && !visible.length)
     grid.innerHTML =
-      '<div class="empty-state"><h3>No matching shades</h3><p>Try a different search or filter.</p></div>';
+      '<div class="empty-state"><h3>No matching blinds</h3><p>Try a different search or filter.</p></div>';
 }
 function hasPoweredAdapter() {
   return state.adapters.some((adapter) => adapter.powered);
@@ -659,7 +585,7 @@ function applyAdapterInventory(inventory) {
           (adapter) => adapter.id === select.value && adapter.powered,
         );
     });
-    if (!$("#setupReviewModal").classList.contains("is-hidden")) {
+    if ($("#setupReviewModal").open) {
       const filter = $("#reviewFilter");
       if (document.activeElement === filter)
         filter.dataset.refreshAdapters = "true";
@@ -725,8 +651,8 @@ function renderAdapterStatus() {
   $("#adapterNoticeDetail").textContent = missing
     ? "Reconnect or power on the missing adapters to save setup."
     : (state.available_adapters || []).length
-      ? "Add an adapter below to scan for shades."
-      : "Connect or power on a USB Bluetooth adapter to scan for shades.";
+      ? "Add an adapter below to scan for blinds."
+      : "Connect or power on a USB Bluetooth adapter to scan for blinds.";
   $$("#scanButton,#emptyScanButton").forEach(
     (button) => (button.disabled = noAdapters || adapterBusy()),
   );
@@ -738,7 +664,7 @@ function renderAdapterStatus() {
 async function exitSetup() {
   if (
     state.devices.length &&
-    !confirm("Exit setup without saving the shade configuration?")
+    !confirm("Exit setup without saving the blind configuration?")
   )
     return;
   const button = $("#exitSetupButton");
@@ -771,10 +697,10 @@ function startScanOverlay(duration, remaining = duration) {
   const elapsedOffset = Math.max(0, duration - remaining) * 1000;
   const started = performance.now() - elapsedOffset;
   let lastStatus = "";
-  $("#scanOverlayTitle").textContent = "Scanning for shades";
+  $("#scanOverlayTitle").textContent = "Scanning for blinds";
   $("#cancelScanButton").disabled = false;
   $("#cancelScanButton").textContent = "Cancel scan";
-  $("#scanOverlay").classList.remove("is-hidden");
+  if (!$("#scanOverlay").open) $("#scanOverlay").showModal();
   const update = () => {
     const elapsed = performance.now() - started;
     const secondsLeft = Math.max(
@@ -801,7 +727,7 @@ function startScanOverlay(duration, remaining = duration) {
 function stopScanOverlay() {
   clearInterval(scanOverlayTimer);
   scanOverlayTimer = null;
-  $("#scanOverlay").classList.add("is-hidden");
+  $("#scanOverlay").close();
   renderAdapterStatus();
   $("#scanProgressFill").style.width = "0%";
   $("#scanProgress").setAttribute("aria-valuenow", "0");
@@ -811,7 +737,12 @@ async function scan() {
     3,
     Math.min(60, Number($("#scanSeconds").value) || 12),
   );
-  await flushSaves();
+  try {
+    await flushSaves();
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
   startScanOverlay(seconds);
   try {
     const result = await api("/api/scan", {
@@ -822,7 +753,7 @@ async function scan() {
     render();
     if (!(scanCancelled || result.cancelled))
       toast(
-        `Found ${state.devices.length} nearby shade${state.devices.length === 1 ? "" : "s"}.`,
+        `Found ${state.devices.length} nearby blind${state.devices.length === 1 ? "" : "s"}.`,
       );
   } catch (error) {
     if (!scanCancelled) {
@@ -858,7 +789,7 @@ async function resumeScan(scanInfo) {
   }
 }
 async function cancelScan() {
-  if ($("#scanOverlay").classList.contains("is-hidden")) return;
+  if (!$("#scanOverlay").open || scanCancelled) return;
   scanCancelled = true;
   const button = $("#cancelScanButton");
   button.disabled = true;
@@ -870,7 +801,7 @@ async function cancelScan() {
     scanCancelled = false;
     button.disabled = false;
     button.textContent = "Cancel scan";
-    $("#scanOverlayTitle").textContent = "Scanning for shades";
+    $("#scanOverlayTitle").textContent = "Scanning for blinds";
     toast(error.message, "error");
   }
 }
@@ -882,7 +813,6 @@ async function clearScan() {
   try {
     await flushSaves();
     state = await api("/api/scan/clear", { method: "POST", body: {} });
-    dirty.clear();
     render();
     toast(
       state.loaded_saved_devices
@@ -912,11 +842,11 @@ function reviewFields(device) {
 function updateReviewFilters(devices) {
   const filter = $("#reviewFilter");
   const selected = filter.value;
-  filter.replaceChildren(new Option("All shades", ""));
+  filter.replaceChildren(new Option("All blinds", ""));
   for (const [field, label] of [
     ["adapter", "Bluetooth adapters"],
-    ["group", "Shade groups"],
-    ["type", "Shade types"],
+    ["group", "Blind groups"],
+    ["type", "Blind types"],
   ]) {
     const options = new Map(
       devices.flatMap((device) => reviewFields(device)[field]),
@@ -962,11 +892,11 @@ function renderSetupReview() {
     }
   }
   const count = selected.length;
-  const shades = `${count} selected shade${count === 1 ? "" : "s"}`;
+  const blinds = `${count} selected blind${count === 1 ? "" : "s"}`;
   $("#reviewCount").textContent =
     filter || query
-      ? `Showing ${matching.length} of ${shades}. Save setup includes all selected shades.`
-      : shades;
+      ? `Showing ${matching.length} of ${blinds}. Save setup includes all selected blinds.`
+      : blinds;
   $("#setupReview").innerHTML = matching.length
     ? [...sections.values()]
         .sort((a, b) => a.label.localeCompare(b.label))
@@ -985,22 +915,29 @@ function renderSetupReview() {
     </section>`,
         )
         .join("")
-    : '<p class="review-no-results">No shades match these filters.</p>';
+    : '<p class="review-no-results">No blinds match these filters.</p>';
 }
 
 async function reviewSetup() {
-  await flushSaves();
+  try {
+    await flushSaves();
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
   $("#reviewGrouping").value = "adapter";
   $("#reviewFilter").value = "";
   $("#reviewSearch").value = "";
   updateReviewFilters(state.devices.filter((device) => device.enabled));
   renderSetupReview();
-  openModal("#setupReviewModal");
+  $("#setupReviewError").textContent = "";
+  if (!$("#setupReviewModal").open) $("#setupReviewModal").showModal();
 }
 async function saveSetup() {
   const button = $("#confirmSetup");
   button.disabled = true;
   button.textContent = "Saving…";
+  $("#setupReviewError").textContent = "";
   try {
     await flushSaves();
     const result = await api("/api/export", { method: "POST", body: {} });
@@ -1009,10 +946,10 @@ async function saveSetup() {
       window.location.replace("/");
       return;
     }
-    closeModal($("#setupReviewModal"));
+    $("#setupReviewModal").close();
     toast("Setup saved.", "success");
   } catch (error) {
-    toast(error.message, "error", 6500);
+    $("#setupReviewError").textContent = error.message;
   } finally {
     button.disabled = false;
     button.textContent = "Save setup";
@@ -1020,7 +957,6 @@ async function saveSetup() {
 }
 
 function openAccount() {
-  modalReturnFocus = document.activeElement;
   const recovery = authSession.role === "recovery";
   $("#accountName").textContent = recovery
     ? `${authSession.username} · Recovery`
@@ -1031,7 +967,7 @@ function openAccount() {
   $("#ownerAccountForm").reset();
   $("#passwordForm").classList.toggle("is-hidden", recovery);
   $("#ownerAccountForm").classList.toggle("is-hidden", !recovery);
-  $("#accountModal").classList.remove("is-hidden");
+  $("#accountModal").showModal();
   $(recovery ? "#ownerUsername" : "#currentPassword").focus();
 }
 async function changePassword(event) {
@@ -1053,7 +989,7 @@ async function changePassword(event) {
       body: { current_password: current, new_password: newPassword },
     });
     if (result.csrf_token) authSession = result;
-    closeModal($("#accountModal"));
+    $("#accountModal").close();
     toast("Password changed.");
   } catch (reason) {
     error.textContent = reason.message;
@@ -1080,7 +1016,7 @@ async function saveOwner(event) {
       body: { username, password },
     });
     if (result.csrf_token) authSession = result;
-    closeModal($("#accountModal"));
+    $("#accountModal").close();
     toast("Owner saved.");
   } catch (reason) {
     error.textContent = reason.message;
@@ -1105,7 +1041,7 @@ async function logout() {
 
 $("#exitSetupButton").addEventListener("click", exitSetup);
 $("#setupHelpButton").addEventListener("click", () =>
-  openModal("#setupHelpModal"),
+  $("#setupHelpModal").showModal(),
 );
 $("#accountButton").addEventListener("click", openAccount);
 $("#passwordForm").addEventListener("submit", changePassword);
@@ -1121,19 +1057,17 @@ $("#setupReviewButton").addEventListener("click", reviewSetup);
 $("#confirmSetup").addEventListener("click", saveSetup);
 $$("[data-close-modal]").forEach((button) =>
   button.addEventListener("click", () =>
-    closeModal(button.closest(".modal-backdrop")),
+    button.closest("dialog").close(),
   ),
 );
 $$(".modal-backdrop").forEach((modal) =>
   modal.addEventListener("click", (event) => {
-    if (event.target === modal) closeModal(modal);
+    if (event.target === modal) modal.close();
   }),
 );
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    const modal = $$(".modal-backdrop:not(.is-hidden)").at(-1);
-    if (modal) closeModal(modal);
-  }
+$("#scanOverlay").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  cancelScan();
 });
 loadAuthSession()
   .then(loadState)

@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import stat
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Any, NamedTuple
 
-from graber.config import load_config
+from graber.config import load_config, parse_config, read_config_pair
 from graber.diagnostics.adapters import AdapterIdentity
+from graber.util.configuration_files import publish_configuration
+from graber.util.private_files import write_private_text
 from .devices import DeviceSetup
 
 
@@ -89,11 +91,9 @@ class SavedSetup:
 def load_saved_setup(config_path: str | Path, secrets_path: str | Path) -> SavedSetup:
     """Load a previously exported setup without exposing credentials to the UI."""
 
-    config = load_config(config_path, secrets_path)
-    with Path(config_path).open("rb") as stream:
-        config_base = tomllib.load(stream)
-    with Path(secrets_path).open("rb") as stream:
-        secrets_base = tomllib.load(stream)
+    documents = read_config_pair(config_path, secrets_path)
+    config_base, secrets_base = documents.config, documents.secrets
+    config = parse_config(config_base, secrets_base)
     adapters = {row["id"]: row for row in config_base.pop("adapters", [])}
     blind_configs = {row["id"]: row for row in config_base.pop("blinds", [])}
     group_configs = {row["id"]: row for row in config_base.pop("groups", [])}
@@ -122,12 +122,18 @@ def load_saved_setup(config_path: str | Path, secrets_path: str | Path) -> Saved
 
 
 def _toml_key(value: str) -> str:
-    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else json.dumps(value)
+    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else _toml_string(value)
+
+
+def _toml_string(value: str) -> str:
+    # A JSON surrogate pair is invalid TOML. Write Unicode scalar values
+    # directly, while still escaping TOML's forbidden DEL control character.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def _toml_value(value: Any) -> str:
     if isinstance(value, str):
-        return json.dumps(value)
+        return _toml_string(value)
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -168,35 +174,17 @@ def _serialize_toml_row(table: str, row: dict[str, Any]) -> list[str]:
     ), ""]
 
 
-def _write_text_no_follow(path: Path, content: str, mode: int) -> None:
-    """Replace a generated file without following an attacker-controlled symlink."""
-
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(temporary, flags, mode)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        os.chmod(path, mode)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+class ConfigurationPaths(NamedTuple):
+    config: Path
+    secrets: Path
 
 
 def write_configuration(
     directory: Path, adapters: dict[str, AdapterIdentity], selected: list[DeviceSetup],
     group_names: dict[str, str], saved_setup: SavedSetup,
-) -> tuple[Path, Path]:
-    directory.mkdir(parents=True, exist_ok=True)
-    config_path, secrets_path = directory / "config.toml", directory / "secrets.toml"
+) -> ConfigurationPaths:
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths = ConfigurationPaths(directory / "config.toml", directory / "secrets.toml")
     base_config = saved_setup.config_base
     lines = _serialize_toml_tables(base_config)
     if not base_config:
@@ -244,6 +232,11 @@ def write_configuration(
     secret_lines = _serialize_toml_tables({**saved_setup.secrets_base, "blinds": secret_rows})
     config_content = "\n".join(lines) + "\n"
     secrets_content = "\n".join(secret_lines)
-    _write_text_no_follow(config_path, config_content, 0o600)
-    _write_text_no_follow(secrets_path, secrets_content, 0o600)
-    return config_path, secrets_path
+    with TemporaryDirectory(prefix=".graber-config-stage-", dir=directory) as temporary:
+        staging = Path(temporary)
+        staged_config, staged_secrets = staging / paths.config.name, staging / paths.secrets.name
+        write_private_text(staged_config, config_content)
+        write_private_text(staged_secrets, secrets_content)
+        load_config(staged_config, staged_secrets)
+        publish_configuration(directory, staging)
+    return paths

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import ipaddress
 from typing import Any
@@ -96,7 +97,7 @@ def portal_middleware(allowed_networks: tuple[str, ...], trusted_proxies: tuple[
         if route in public:
             return await handler(request)
         token = request.cookies.get(auth_manager.cookie_name)
-        session = auth_manager.get_session(token)
+        session = await asyncio.to_thread(auth_manager.get_session, token) if token else None
         if session is None:
             return unauthorized(request)
         request["graber_session"] = session

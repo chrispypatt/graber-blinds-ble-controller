@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 from graber.diagnostics.adapters import AdapterIdentity
-from .configuration import SavedSetup, write_configuration
+from .configuration import ConfigurationPaths, SavedSetup, write_configuration
 from .devices import DeviceSetup, opaque_id, slug
 from .identify_cli import MotorObservation, inspect_motor, scan
 
@@ -277,26 +278,31 @@ class SetupSession:
         }
 
     def configure(self, key: str, body: dict[str, Any]) -> None:
-        device = self.devices[key]
+        current = self.devices[key]
+        device = replace(current)
+        groups = dict(self.groups)
         old_name = device.friendly_name
         device.friendly_name = str(body.get("name", device.friendly_name)).strip() or device.friendly_name
         generated_id = device.id if device.friendly_name == old_name else slug(device.friendly_name)
-        if any(other is not device and other.id == generated_id for other in self.devices.values()):
+        if any(other is not current and other.id == generated_id for other in self.devices.values()):
             raise ValueError(f"another device already uses generated id {generated_id!r}")
         device.id = generated_id
         device.dual_rail = bool(body.get("dual_rail", device.dual_rail))
         requested = body.get("preferred_adapter", device.preferred_adapter) or None
-        if requested is not None and requested not in self.adapters and not (
-            requested == device.preferred_adapter and requested in self.saved_setup.adapters
-        ):
-            raise ValueError("unknown adapter assignment")
+        if requested is not None:
+            if not isinstance(requested, str) or (
+                requested not in self.adapters and not (
+                    requested == device.preferred_adapter and requested in self.saved_setup.adapters
+                )
+            ):
+                raise ValueError("unknown adapter assignment")
         device.preferred_adapter = requested
         requested_groups = body.get("groups")
         if requested_groups is None and "group" in body:
             legacy_group = str(body.get("group", "")).strip()
             requested_groups = [legacy_group] if legacy_group else []
         if requested_groups is None:
-            requested_groups = [self.groups.get(group_id, group_id) for group_id in device.groups]
+            requested_groups = [groups.get(group_id, group_id) for group_id in device.groups]
         if not isinstance(requested_groups, list) or len(requested_groups) > 20:
             raise ValueError("groups must be a list of at most 20 names")
         normalized_groups: list[str] = []
@@ -306,10 +312,9 @@ class SetupSession:
                 continue
             if len(friendly) > 60 or not re.search(r"[A-Za-z0-9]", friendly):
                 raise ValueError("group names must contain a letter or number and be at most 60 characters")
-            group_id = next((key for key, name in self.groups.items() if name == friendly),
+            group_id = next((key for key, name in groups.items() if name == friendly),
                             slug(friendly))
-            if group_id not in self.groups:
-                self.groups[group_id] = friendly
+            groups.setdefault(group_id, friendly)
             if group_id not in normalized_groups:
                 normalized_groups.append(group_id)
         device.groups = tuple(normalized_groups)
@@ -323,6 +328,8 @@ class SetupSession:
         elif (self.allow_code_read and body.get("use_candidate") is True and
               device.observation.candidate_access_code):
             device.access_code = device.observation.candidate_access_code
+        self.devices[key] = device
+        self.groups = groups
 
     async def inspect(self, key: str) -> None:
         async with self.ble_lock:
@@ -341,7 +348,7 @@ class SetupSession:
         except KeyError as exc:
             raise ValueError(f"Bluetooth adapter {adapter_id} is unavailable") from exc
 
-    def export(self) -> tuple[Path, Path]:
+    def export(self) -> ConfigurationPaths:
         if self.export_dir is None:
             raise ValueError("setup saving was not enabled at launch")
         if self.ble_lock.locked():
@@ -354,7 +361,7 @@ class SetupSession:
         if not selected:
             raise ValueError("no devices have been discovered")
         if any(not item.access_code for item in selected):
-            raise ValueError("selected shades need access codes before setup can be saved")
+            raise ValueError("selected blinds need access codes before setup can be saved")
         blind_ids = [item.id for item in selected]
         if len(set(blind_ids)) != len(blind_ids):
             raise ValueError("device ids must be unique")

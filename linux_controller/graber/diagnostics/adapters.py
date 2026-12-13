@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
+from ..bluetooth.bluez import BLUEZ_ADAPTER_INTERFACE, BLUEZ_SERVICE, adapter_path
+
 
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
@@ -109,8 +111,8 @@ def _bluez_property(runner: CommandRunner, hci_name: str, property_name: str) ->
 
     try:
         result = runner((
-            "busctl", "--system", "get-property", "org.bluez",
-            f"/org/bluez/{hci_name}", "org.bluez.Adapter1", property_name,
+            "busctl", "--system", "get-property", BLUEZ_SERVICE,
+            adapter_path(hci_name), BLUEZ_ADAPTER_INTERFACE, property_name,
         ))
     except (FileNotFoundError, OSError, subprocess.SubprocessError):
         return None

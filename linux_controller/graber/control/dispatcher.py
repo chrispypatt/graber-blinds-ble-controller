@@ -10,8 +10,9 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from .blind import BlindController
-from .commands import BlindCommand, CommandResult, Outcome
+from .commands import BlindCommand, CommandProgress, CommandResult, Outcome
 from graber.bluetooth.protocol import CommandKind
+from graber.diagnostics.events import Telemetry, TelemetryEvent
 
 
 class QueueFull(RuntimeError):
@@ -45,7 +46,7 @@ class GroupMemberAdmission:
 
 class BlindDispatcher:
     def __init__(self, blind: BlindController, max_queue: int = 8, dedupe_size: int = 256,
-                 telemetry: Callable[[str, dict[str, object]], None] | None = None):
+                 telemetry: Telemetry | None = None):
         self.blind = blind
         self._queue: asyncio.Queue[_Queued | None] = asyncio.Queue(max_queue)
         self._dedupe_size = dedupe_size
@@ -57,13 +58,13 @@ class BlindDispatcher:
         self._active_task: asyncio.Task[CommandResult] | None = None
         self._pending_after_stop: _Queued | None = None
         self._stop_in_progress: asyncio.Future[CommandResult] | None = None
-        self._lifecycle_listener: Callable[[str, str, str], None] | None = None
+        self._lifecycle_listener: Callable[[str, CommandProgress, str], None] | None = None
         self._telemetry = telemetry or (lambda _event, _fields: None)
 
-    def set_lifecycle_listener(self, listener: Callable[[str, str, str], None]) -> None:
+    def set_lifecycle_listener(self, listener: Callable[[str, CommandProgress, str], None]) -> None:
         self._lifecycle_listener = listener
 
-    def _notify_lifecycle(self, status: str, command_id: str) -> None:
+    def _notify_lifecycle(self, status: CommandProgress, command_id: str) -> None:
         if self._lifecycle_listener is not None:
             self._lifecycle_listener(self.blind.config.id, status, command_id)
 
@@ -118,31 +119,38 @@ class BlindDispatcher:
 
     @staticmethod
     def _same_target(first: BlindCommand, second: BlindCommand) -> bool:
-        return (first.kind, first.rail, first.position) == (second.kind, second.rail, second.position)
+        return (
+            (first.kind, first.rail, first.position, first.preset_index)
+            == (second.kind, second.rail, second.position, second.preset_index)
+        )
 
     def _submit_locked(
         self, command: BlindCommand, generation: int | None = None,
         *, defer_until_group_release: bool = False,
     ) -> asyncio.Future[CommandResult]:
+        # An incoming delivery can repeat its ID even after the request completes.
         previous = self._results.get(command.id)
         if previous is not None:
-            completed = isinstance(previous, CommandResult)
-            self._telemetry("dispatcher_command_duplicate", {
+            if isinstance(previous, CommandResult):
+                existing = asyncio.get_running_loop().create_future()
+                existing.set_result(replace(previous, outcome=Outcome.DUPLICATE))
+                duplicate_state = "completed"
+            else:
+                existing = previous
+                duplicate_state = "in_flight"
+            self._telemetry(TelemetryEvent.DISPATCHER_COMMAND_DUPLICATE, {
                 "blind_id": self.blind.config.id,
                 "command_id": command.id,
-                "duplicate_state": "completed" if completed else "in_flight",
+                "duplicate_state": duplicate_state,
             })
-            if isinstance(previous, CommandResult):
-                duplicate = asyncio.get_running_loop().create_future()
-                duplicate.set_result(replace(previous, outcome=Outcome.DUPLICATE))
-                return duplicate
-            return previous
+            return existing
 
         if not self._worker:
             self.start()
         future = asyncio.get_running_loop().create_future()
         self._results[command.id] = future
         if generation is not None and generation != self._generation:
+            # A STOP during group preparation made this prepared work stale.
             item = _Queued(command, future, generation, time.monotonic(), self._queue.qsize())
             self._store_result_locked(item, self._superseded_result(item, "newer-stop"))
             return future
@@ -191,7 +199,7 @@ class BlindDispatcher:
                 stop_command, stop_future, self._generation,
                 item.queued_at, 0, internal_stop=True,
             ))
-            self._telemetry("dispatcher_command_conflict", {
+            self._telemetry(TelemetryEvent.DISPATCHER_COMMAND_CONFLICT, {
                 "blind_id": self.blind.config.id,
                 "command_id": command.id,
                 "interrupted_command_id": active_item.command.id,
@@ -205,7 +213,7 @@ class BlindDispatcher:
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
             self._results.pop(command.id, None)
-            self._telemetry("dispatcher_queue_full", {
+            self._telemetry(TelemetryEvent.DISPATCHER_QUEUE_FULL, {
                 "blind_id": self.blind.config.id,
                 "command_id": command.id,
                 "kind": command.kind.value,
@@ -223,13 +231,13 @@ class BlindDispatcher:
             self._queue.put_nowait(pending)
 
     def _record_queued(self, item: _Queued) -> None:
-        self._telemetry("dispatcher_command_queued", {
+        self._telemetry(TelemetryEvent.DISPATCHER_COMMAND_QUEUED, {
             "blind_id": self.blind.config.id,
             "command_id": item.command.id,
             "kind": item.command.kind.value,
             "queue_depth": item.queue_depth_at_enqueue + 1,
         })
-        self._notify_lifecycle("queued", item.command.id)
+        self._notify_lifecycle(CommandProgress.QUEUED, item.command.id)
 
     def _superseded_result(self, item: _Queued, stop_id: str) -> CommandResult:
         return CommandResult(
@@ -243,7 +251,7 @@ class BlindDispatcher:
         queue_wait_ms = (
             ((item.started_at or now) - item.queued_at) * 1000
         )
-        self._telemetry("dispatcher_command_completed", {
+        self._telemetry(TelemetryEvent.DISPATCHER_COMMAND_COMPLETED, {
             "blind_id": self.blind.config.id,
             "command_id": item.command.id,
             "kind": item.command.kind.value,
@@ -292,12 +300,14 @@ class BlindDispatcher:
             result: CommandResult | None = None
             try:
                 async with self._state_lock:
+                    # A STOP can advance the generation between dequeueing
+                    # this command and taking the state lock.
                     if not item.is_stop and item.generation != self._generation:
                         result = self._superseded_result(item, "newer-stop")
                     else:
                         self._active_item = item
                         item.started_at = time.monotonic()
-                        self._telemetry("dispatcher_command_started", {
+                        self._telemetry(TelemetryEvent.DISPATCHER_COMMAND_STARTED, {
                             "blind_id": self.blind.config.id,
                             "command_id": item.command.id,
                             "kind": item.command.kind.value,
@@ -307,7 +317,7 @@ class BlindDispatcher:
                             "queue_depth_at_enqueue": item.queue_depth_at_enqueue,
                         })
                         if not item.internal_stop:
-                            self._notify_lifecycle("running", item.command.id)
+                            self._notify_lifecycle(CommandProgress.RUNNING, item.command.id)
                         self._active_task = asyncio.create_task(
                             self.blind.execute(item.command),
                             name=f"blind-execute-{self.blind.config.id}",
@@ -333,10 +343,13 @@ class BlindDispatcher:
                             error="controller shutdown during execution",
                         )
                     if self._active_item is item:
+                        # Clear the running task and its queue entry together.
                         self._active_item = None
                         self._active_task = None
                     self._store_result_locked(item, result)
                     if item.internal_stop:
+                        # The future holds the STOP result. Only confirmed STOP
+                        # lets a waiting replacement move, subject to group release.
                         if self._stop_in_progress is item.future:
                             self._stop_in_progress = None
                         if result.outcome is Outcome.COMPLETED:

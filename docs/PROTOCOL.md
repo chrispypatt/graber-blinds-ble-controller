@@ -22,6 +22,20 @@ architecture constraints.
 | Top notification | same | `900EEAEB-0F27-4808-809C-4026A8FD7D5A` |
 | Battery | standard Battery Service | `2A19` |
 
+A GATT service groups related data and commands. A characteristic is the
+UUID-addressed value a client reads, writes, or subscribes to inside a service.
+The motor exposes separate characteristics for the two rail targets and their
+position feedback. The table records the observed firmware interface.
+
+| Control position | 0% open | 100% open |
+| --- | --- | --- |
+| Single-rail or TDBU bottom rail | Lower rail at the sill, raw 0 | Lower rail raised to the headrail, raw 100 |
+| TDBU top rail | Top rail at the headrail, raw 100 | Top rail lowered to the bottom of its travel, raw 0 |
+
+Actual travel is limited by the position of the other rail. The application
+uses these percentages for independent rail controls. A full Open or Close is
+a separate command on TDBU models.
+
 The historical dispatcher authenticated, discovered and cached handles,
 subscribed to rail notifications, sent one command at a time, and kept a
 successful connection warm briefly so Stop or a follow-up command did not pay
@@ -33,14 +47,19 @@ workaround, not a Linux architecture requirement.
 - Bottom position: write target byte `0..100`, then `0x14` to the access/direct
   command characteristic.
 - Top position: write target byte `0..100`, then `0x14` to Execute.
-- Stop: `0x10` to both access/direct command and Execute.
+- Stop: `0x10` to access/direct command and, when present, `0x10` to Execute.
+  The controller separates those two writes by at least 100 ms as a pacing
+  precaution. The single-write path needs no inter-write delay.
 - Favorite: `0x16` to the access/direct command characteristic. The preserved
-  reference dispatcher used this sequence for both single-rail and TDBU shades.
+  reference dispatcher used this sequence for both single-rail and TDBU blinds.
 - Fully open: `0x12` to access/direct command on the tested TDBU firmware.
 - Fully closed: `0x12` to Execute, then `0x13` to access/direct command on the
-  tested TDBU firmware (about 45–55 ms apart).
-- Presets 5 and custom indices: write the preset index, then `0x15` to the
-  access/direct command characteristic.
+  tested TDBU firmware (about 45–55 ms apart). The controller uses 50 ms.
+  TDBU full Open and Close send no rail percentage target. Single-rail full
+  Open and Close set the bottom target to 100 and 0 respectively.
+- Preset: write the preset index, then `0x15` to the access/direct command
+  characteristic. Preset positions depend on motor programming. The
+  controller checks for fresh movement evidence followed by settling.
 
 ### TDBU shared stack movement
 
@@ -84,7 +103,7 @@ establish persistent coexistence of two arbitrary positions.
 
 Favorite (`0x16`) is validated by official-app captures and the preserved
 reference dispatcher, which used the same sequence for single-rail and TDBU
-shades.
+blinds.
 
 Rail direction in Home Assistant is normalized by the package. The raw TDBU
 top value is inverted when exposed as a cover position.
@@ -93,7 +112,10 @@ top value is inverted when exposed as a cover position.
 
 - The historical ESP32 build was intentionally limited to three BLE clients;
   this is not a Linux or protocol limit. Linux adapter concurrency remains a
-  deployment measurement, not a guaranteed capacity.
+  deployment measurement, not a guaranteed capacity. In paired tests with
+  six blinds, spreading cold connections across USB adapters improved
+  throughput. Overlapping more cold starts on one radio sometimes increased
+  connection delay. Tune per-radio concurrency with the installed hardware.
 - Advertised position bytes are useful but are validated against GATT
   notifications during active commands.
 - Battery readings can be wrong on the motor itself; a value also reported as

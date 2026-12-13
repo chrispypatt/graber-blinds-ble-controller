@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#17211c" />
-    <title>Set up shades · Graber Control</title>
+    <title>Set up blinds · Graber Control</title>
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body class="setup-page">
@@ -12,7 +12,7 @@
       <header class="topbar">
         <a class="brand" href="/" aria-label="Graber Control setup home"
           ><span
-            ><strong>Graber Control</strong><small>Shade setup</small></span
+            ><strong>Graber Control</strong><small>Blind setup</small></span
           ></a
         >
         <div class="topbar-actions">
@@ -29,7 +29,7 @@
       </header>
       <main class="page-wrap">
         <section class="hero setup-hero">
-          <div><h1>Set up shades</h1></div>
+          <div><h1>Set up blinds</h1></div>
           <div class="hero-actions">
             <button
               class="button hero-help is-hidden"
@@ -56,7 +56,7 @@
         <section class="stats-grid" aria-label="Setup summary">
           <article class="stat-card">
             <span class="stat-icon signal">⌁</span>
-            <div><strong id="foundCount">0</strong><small>shades</small></div>
+            <div><strong id="foundCount">0</strong><small>blinds</small></div>
           </article>
           <article class="stat-card">
             <span class="stat-icon check">✓</span>
@@ -85,7 +85,7 @@
         <section class="content-section">
           <div class="section-heading split">
             <div>
-              <h2>Shades</h2>
+              <h2>Blinds</h2>
               <p id="deviceSummary">Run a scan to begin.</p>
             </div>
             <div class="toolbar">
@@ -94,12 +94,12 @@
                 ><input
                   id="searchInput"
                   type="search"
-                  placeholder="Search shades"
-                  aria-label="Search shades" /></label
+                  placeholder="Search blinds"
+                  aria-label="Search blinds" /></label
               ><label class="select-wrap"
                 ><span class="sr-only">Filter devices</span
                 ><select id="filterSelect">
-                  <option value="all">All shades</option>
+                  <option value="all">All blinds</option>
                   <option value="needs_setup">Needs setup</option>
                   <option value="configured">Configured</option>
                   <option value="included">Selected for setup</option>
@@ -135,9 +135,9 @@
           </div>
           <div class="empty-state" id="emptyState">
             <div class="empty-window" aria-hidden="true"><span></span></div>
-            <h3>No shades found</h3>
+            <h3>No blinds found</h3>
             <button class="button primary" id="emptyScanButton" type="button">
-              Scan for shades
+              Scan for blinds
             </button>
           </div>
           <div class="device-grid" id="deviceGrid" aria-live="polite"></div>
@@ -145,7 +145,7 @@
       </main>
       <footer class="review-bar" id="reviewBar">
         <div>
-          <strong id="reviewTitle">No shades selected</strong
+          <strong id="reviewTitle">No blinds selected</strong
           ><span id="reviewCopy">0 configured</span>
         </div>
         <button
@@ -158,15 +158,13 @@
         </button>
       </footer>
     </div>
-    <div
-      class="scan-overlay is-hidden"
+    <dialog
+      class="scan-overlay"
       id="scanOverlay"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="scanOverlayTitle"
     >
       <section class="scan-panel">
-        <h2 id="scanOverlayTitle">Scanning for shades</h2>
+        <h2 id="scanOverlayTitle">Scanning for blinds</h2>
         <strong id="scanCountdown">12s</strong>
         <div
           class="scan-progress-track"
@@ -183,12 +181,10 @@
           Cancel scan
         </button>
       </section>
-    </div>
-    <div
-      class="modal-backdrop is-hidden"
+    </dialog>
+    <dialog
+      class="modal-backdrop"
       id="accountModal"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="accountTitle"
     >
       <section class="modal-card narrow">
@@ -268,12 +264,10 @@
           </button>
         </div>
       </section>
-    </div>
-    <div
-      class="modal-backdrop is-hidden"
+    </dialog>
+    <dialog
+      class="modal-backdrop"
       id="setupHelpModal"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="setupHelpTitle"
     >
       <section class="modal-card guide-modal">
@@ -284,12 +278,12 @@
         >
           ×
         </button>
-        <h2 id="setupHelpTitle">Configure shades</h2>
+        <h2 id="setupHelpTitle">Configure blinds</h2>
         <ol class="guide-steps">
           <li>
             <strong>Scan</strong
             ><span
-              >Scan for shades. Increase the duration only if one is
+              >Scan for blinds. Increase the duration only if one is
               missing.</span
             >
           </li>
@@ -311,7 +305,7 @@
               <div>
                 <dt>Groups</dt>
                 <dd>
-                  Optional additional controls for commanding several shades
+                  Optional additional controls for commanding several blinds
                   together. Browse common rooms or type a new group. Individual
                   controls remain available.
                 </dd>
@@ -322,28 +316,26 @@
               </div>
               <div>
                 <dt>Set up</dt>
-                <dd>Adds the shade to this controller.</dd>
+                <dd>Adds the blind to this controller.</dd>
               </div>
               <div>
                 <dt>TDBU</dt>
                 <dd>
-                  Two-rail shade. Scan selects it when top-rail data is visible.
+                  Two-rail blind. Scan selects it when top-rail data is visible.
                 </dd>
               </div>
             </dl>
           </li>
           <li>
             <strong>Finish</strong
-            ><span>Review the shades, then save the setup.</span>
+            ><span>Review the blinds, then save the setup.</span>
           </li>
         </ol>
       </section>
-    </div>
-    <div
-      class="modal-backdrop is-hidden"
+    </dialog>
+    <dialog
+      class="modal-backdrop"
       id="setupReviewModal"
-      role="dialog"
-      aria-modal="true"
       aria-labelledby="setupReviewTitle"
     >
       <section class="modal-card review-modal">
@@ -360,24 +352,25 @@
             ><span>Group by</span
             ><select id="reviewGrouping">
               <option value="adapter">Bluetooth adapter</option>
-              <option value="group">Shade group</option>
-              <option value="type">Shade type</option>
-              <option value="name">Shade name (A–Z)</option>
+              <option value="group">Blind group</option>
+              <option value="type">Blind type</option>
+              <option value="name">Blind name (A–Z)</option>
             </select></label
           >
           <label class="field"
             ><span>Filter by</span
             ><select id="reviewFilter">
-              <option value="">All shades</option>
+              <option value="">All blinds</option>
             </select></label
           >
           <label class="field"
-            ><span>Search shades</span
+            ><span>Search blinds</span
             ><input id="reviewSearch" type="search" placeholder="Name or ID"
           /></label>
         </div>
         <p class="review-count" id="reviewCount" role="status"></p>
         <div class="review-list" id="setupReview"></div>
+        <p class="form-error" id="setupReviewError" role="alert"></p>
         <div class="modal-actions">
           <button class="button secondary" data-close-modal type="button">
             Back</button
@@ -386,7 +379,68 @@
           </button>
         </div>
       </section>
-    </div>
+    </dialog>
+    <template id="deviceCardTemplate">
+      <article class="device-card">
+        <div class="card-head">
+          <div class="device-title">
+            <div class="device-icon"><span></span></div>
+            <div><h3></h3><p></p></div>
+          </div>
+          <span class="badge"></span>
+        </div>
+        <div class="card-position">
+          <div class="position-chip" data-rail="bottom"><small></small><strong></strong></div>
+          <div class="position-chip" data-rail="top">
+            <small>Top rail</small><strong></strong>
+          </div>
+        </div>
+        <form class="device-form">
+          <div class="form-grid">
+            <label class="field full">
+              <span>Friendly name</span>
+              <input data-field="name" placeholder="e.g. Living Left" required>
+            </label>
+            <label class="field">
+              <span>Generated ID</span>
+              <input data-field="id" readonly>
+            </label>
+            <div class="field full">
+              <span>Groups</span>
+              <div class="group-picker">
+                <div class="group-chips" data-group-chips></div>
+                <div class="group-entry">
+                  <input data-group-input role="combobox" aria-autocomplete="list"
+                    aria-expanded="false" placeholder="Add a group">
+                  <button class="button secondary compact browse-groups" type="button">Browse</button>
+                  <button class="button secondary compact add-group" type="button">Add</button>
+                </div>
+                <div class="group-menu is-hidden" data-group-menu role="listbox"></div>
+              </div>
+            </div>
+            <label class="field full">
+              <span>Preferred Bluetooth adapter</span>
+              <select data-field="preferred_adapter"></select>
+            </label>
+            <div class="toggle-row">
+              <div class="toggle-label">
+                <label class="switch"><input data-field="enabled" type="checkbox"><span></span></label>
+                <div><strong>Set up</strong></div>
+              </div>
+              <div class="toggle-label">
+                <label class="switch"><input data-field="dual_rail" type="checkbox"><span></span></label>
+                <div><strong>TDBU</strong></div>
+              </div>
+            </div>
+            <div class="credential-note">Credential required</div>
+            <div class="card-actions">
+              <span class="dirty-note"></span>
+              <div><button class="button secondary identify" type="button">Identify with jog</button></div>
+            </div>
+          </div>
+        </form>
+      </article>
+    </template>
     <div class="toast-region" id="toasts" aria-live="polite"></div>
     <script src="/assets/setup.js" defer></script>
   </body>

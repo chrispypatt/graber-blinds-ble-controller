@@ -1,7 +1,7 @@
 # Linux controller
 
 This package is the independently deployable Raspberry Pi/BlueZ implementation.
-The service starts in setup mode until the private shade inventory is saved.
+The service starts in setup mode until the private blind inventory is saved.
 
 For deployment, use `deploy/install.sh` and complete the browser setup wizard
 described in `../docs/RPI5_SETUP.md`. Manual configuration and command-line
@@ -41,8 +41,8 @@ idempotent. An explicit STOP clears pending movement. A synchronized group
 can stop busy members immediately and releases replacement movements only
 after readiness and confirmed stops allow them under its group policy.
 
-MQTT Discovery publishes native Home Assistant shade covers, including a
-command-only full-shade Open/Close/Stop cover for each TDBU motor alongside its
+MQTT Discovery publishes native Home Assistant covers, including a
+command-only full-blind Open/Close/Stop cover for each TDBU motor alongside its
 independent rail covers. Expose these covers directly through Home Assistant
 Cloud for Alexa instead of duplicating movement commands as scripts. See the
 [Home Assistant setup instructions](../docs/RPI5_SETUP.md#home-assistant)

@@ -304,6 +304,10 @@ def test_normal_gatt_failure_does_not_offline_adapter():
         runtime = manager._runtime["a"]
         manager.record_failure(runtime, RuntimeError("GATT operation timed out"))
         assert runtime.resolved is not None
+        error = RuntimeError("Device1 object disappeared")
+        error.dbus_error = "org.freedesktop.DBus.Error.UnknownObject"
+        manager.record_failure(runtime, error)
+        assert runtime.resolved is not None
         manager.record_failure(
             runtime,
             RuntimeError("org.freedesktop.DBus.Error.UnknownObject: adapter vanished"),

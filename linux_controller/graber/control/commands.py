@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field
-from enum import Enum
+from dataclasses import asdict, dataclass, field, replace
+from enum import Enum, StrEnum
 
 from graber.bluetooth.protocol import CommandKind, Rail
 
@@ -20,6 +20,31 @@ class Outcome(str, Enum):
     DUPLICATE = "duplicate"
 
 
+class CommandProgress(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    WRITE_ACKNOWLEDGED = "write_acknowledged"
+    AWAITING_FEEDBACK = "awaiting_feedback"
+
+
+class TargetKind(StrEnum):
+    BLIND = "blind"
+    GROUP = "group"
+
+
+@dataclass(frozen=True, slots=True)
+class CommandIntent:
+    kind: CommandKind
+    rail: Rail | None = None
+    raw_position: int | None = None
+    preset_index: int | None = None
+
+    def bind(self, command_id: str) -> BlindCommand:
+        return BlindCommand(
+            command_id, self.kind, self.rail, self.raw_position, preset_index=self.preset_index,
+        )
+
+
 @dataclass(frozen=True)
 class BlindCommand:
     id: str
@@ -28,48 +53,106 @@ class BlindCommand:
     position: int | None = None  # raw motor coordinate; boundaries convert HA values
     received_at: float = field(default_factory=time.time)
     internal: bool = False
+    preset_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WriteAcknowledgement:
+    blind_id: str
+    command_id: str
+    step: int
+    steps: int
+    internal: bool
+
+
+class BatteryStatus(StrEnum):
+    UNREAD = "unread"
+    REPORTED = "reported"
+    ZERO_UNCONFIRMED = "zero_unconfirmed"
+    ZERO_REPEATED = "zero_repeated"
+
+
+@dataclass(frozen=True, slots=True)
+class BatteryObservation:
+    accepted_percentage: int | None = None
+    raw_percentage: int | None = None
+    accepted_at: float | None = None
+    read_at: float | None = None
+    zero_reads: int = 0
+
+    def with_reading(self, level: int, read_at: float) -> BatteryObservation:
+        # Genuine low-to-empty readings remain actionable. Repeated high-to-zero
+        # readings can persist for days, so their count alone cannot confirm empty.
+        accepted = level > 0 or (self.accepted_percentage is not None and self.accepted_percentage <= 10)
+        return BatteryObservation(
+            accepted_percentage=level if accepted else self.accepted_percentage,
+            raw_percentage=level,
+            accepted_at=read_at if accepted else self.accepted_at,
+            read_at=read_at,
+            zero_reads=min(self.zero_reads + 1, 2**31 - 1) if level == 0 else 0,
+        )
+
+    @property
+    def status(self) -> BatteryStatus:
+        if self.raw_percentage is None:
+            return BatteryStatus.UNREAD
+        if self.raw_percentage == 0 and self.accepted_percentage != 0:
+            return BatteryStatus.ZERO_REPEATED if self.zero_reads > 1 else BatteryStatus.ZERO_UNCONFIRMED
+        return BatteryStatus.REPORTED
+
+    def fields(self) -> dict[str, object]:
+        return {
+            "battery": self.accepted_percentage,
+            "battery_raw": self.raw_percentage,
+            "battery_read_at": self.read_at,
+            "battery_accepted_at": self.accepted_at,
+            "battery_zero_reads": self.zero_reads,
+            "battery_status": self.status.value,
+        }
 
 
 @dataclass
 class PositionState:
     bottom: int | None = None
     top: int | None = None
-    battery: int | None = None
+    battery: BatteryObservation = field(default_factory=BatteryObservation)
     rssi: int | None = None
     updated_at: float | None = None
-    battery_raw: int | None = None
-    battery_read_at: float | None = None
-    battery_accepted_at: float | None = None
-    battery_zero_reads: int = 0
 
     def observe_battery(self, level: int, read_at: float) -> None:
-        """Keep a credible baseline when a motor suddenly starts returning zero."""
-        self.battery_raw = level
-        self.battery_read_at = read_at
-        self.battery_zero_reads = self.battery_zero_reads + 1 if level == 0 else 0
-        # Genuine low-to-empty readings remain actionable. Repeated high-to-zero
-        # readings can persist for days, so their count alone cannot confirm empty.
-        if level > 0 or (self.battery is not None and self.battery <= 10):
-            self.battery = level
-            self.battery_accepted_at = read_at
-
-    @property
-    def battery_status(self) -> str:
-        if self.battery_raw is None:
-            return "unread"
-        if self.battery_raw == 0 and self.battery != 0:
-            return "zero_repeated" if self.battery_zero_reads > 1 else "zero_unconfirmed"
-        return "reported"
+        self.battery = self.battery.with_reading(level, read_at)
 
     def battery_fields(self) -> dict[str, object]:
-        return {
-            "battery": self.battery,
-            "battery_raw": self.battery_raw,
-            "battery_read_at": self.battery_read_at,
-            "battery_accepted_at": self.battery_accepted_at,
-            "battery_zero_reads": self.battery_zero_reads,
-            "battery_status": self.battery_status,
-        }
+        return self.battery.fields()
+
+
+@dataclass(slots=True)
+class ConnectionTimings:
+    """Latencies observed while acquiring or reusing one session."""
+
+    active_queue_ms: float | None = None
+    cold_queue_ms: float | None = None
+    discovery_ms: float | None = None
+    connect_ms: float | None = None
+    notify_setup_ms: float | None = None
+    gatt_setup_ms: float | None = None
+    auth_ms: float | None = None
+    connection_age_ms: float | None = None
+    warm_connection: bool | None = None
+
+    def observed_fields(self) -> dict[str, object]:
+        return {name: value for name, value in asdict(self).items() if value is not None}
+
+
+@dataclass(slots=True)
+class CommandMetrics:
+    controller_queue_ms: float | None = None
+    connection: ConnectionTimings = field(default_factory=ConnectionTimings)
+    command_ack_ms: float | None = None
+    feedback_ms: float | None = None
+    feedback_first_sample_ms: float | None = None
+    movement_start_ms: float | None = None
+    movement_observed: bool = False
 
 
 @dataclass
@@ -80,39 +163,29 @@ class CommandResult:
     adapter_id: str | None = None
     attempts: int = 0
     received_at: float = 0.0
-    controller_queue_ms: float | None = None
-    cold_queue_ms: float | None = None
-    discovery_ms: float | None = None
-    connect_ms: float | None = None
-    notify_setup_ms: float | None = None
-    gatt_setup_ms: float | None = None
-    auth_ms: float | None = None
-    connection_age_ms: float | None = None
-    warm_connection: bool = False
-    command_ack_ms: float | None = None
-    feedback_ms: float | None = None
-    feedback_first_sample_ms: float | None = None
-    movement_start_ms: float | None = None
     finished_at: float = field(default_factory=time.time)
-    movement_observed: bool = False
     error_category: str | None = None
     error: str | None = None
+    metrics: CommandMetrics = field(default_factory=CommandMetrics)
 
-    def record_connection_timings(self, timings: dict[str, float]) -> None:
-        self.cold_queue_ms = timings.get("cold_queue_ms", self.cold_queue_ms)
-        self.discovery_ms = timings.get("discovery_ms", self.discovery_ms)
-        self.connect_ms = timings.get("connect_ms", self.connect_ms)
-        self.notify_setup_ms = timings.get("notify_setup_ms", self.notify_setup_ms)
-        self.gatt_setup_ms = timings.get("gatt_setup_ms", self.gatt_setup_ms)
-        self.auth_ms = timings.get("auth_ms", self.auth_ms)
-        self.connection_age_ms = timings.get(
-            "connection_age_ms", self.connection_age_ms
-        )
-        self.warm_connection = bool(timings.get("warm_connection", False))
+    def record_connection_timings(self, timings: ConnectionTimings) -> None:
+        self.metrics.connection = replace(self.metrics.connection, **timings.observed_fields())
+
+    def api_fields(self) -> dict[str, object]:
+        """Preserve the public flat result even though timings are grouped internally."""
+        fields = asdict(self)
+        metrics = fields.pop("metrics")
+        connection = metrics.pop("connection")
+        # Active-slot queue timing belongs to connection phase events.
+        del connection["active_queue_ms"]
+        connection["warm_connection"] = bool(connection["warm_connection"])
+        fields.update(metrics)
+        fields.update(connection)
+        fields["outcome"] = self.outcome.value
+        return fields
 
     def telemetry_fields(self) -> dict[str, object]:
-        fields = asdict(self)
-        fields["outcome"] = self.outcome.value
+        fields = self.api_fields()
         fields["total_latency_ms"] = max(0.0, (self.finished_at - self.received_at) * 1000)
         return fields
 

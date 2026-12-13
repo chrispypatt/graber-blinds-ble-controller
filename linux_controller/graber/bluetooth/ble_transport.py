@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from .bluez_observer import BluezPhaseObserver
+from .errors import ADAPTER_UNAVAILABLE_DBUS_ERRORS
 
 
 Notification = Callable[[bytes], None]
@@ -21,6 +22,12 @@ class DiscoveredDevice:
     name: str | None
     rssi: int | None
     manufacturer_data: dict[int, bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class _AdvertisementCacheEntry:
+    observed_at: float
+    device: DiscoveredDevice
 
 
 class BleConnection(Protocol):
@@ -79,7 +86,7 @@ class BleakTransport:
         except ImportError as exc:  # pragma: no cover - deployment dependency
             raise RuntimeError("Bleak is required for live Bluetooth operation") from exc
         self._client_type, self._scanner_type = BleakClient, BleakScanner
-        self._advertisements: dict[tuple[str, str], tuple[float, DiscoveredDevice]] = {}
+        self._advertisements: dict[tuple[str, str], _AdvertisementCacheEntry] = {}
         self._advertisement_events: dict[tuple[str, str], asyncio.Event] = {}
         self._monitored_adapters: set[str] = set()
         self._phase_observer = BluezPhaseObserver()
@@ -96,10 +103,14 @@ class BleakTransport:
 
     def _remember(self, adapter: str, discovered: DiscoveredDevice) -> None:
         key = (adapter, discovered.address.upper())
-        self._advertisements[key] = (time.monotonic(), discovered)
+        self._advertisements[key] = _AdvertisementCacheEntry(time.monotonic(), discovered)
         event = self._advertisement_events.get(key)
         if event is not None:
             event.set()
+
+    def remember_advertisement(self, adapter: str, device: object, advertisement: object) -> None:
+        """Share an observation made by a scanner owned by a diagnostic trial."""
+        self._remember(adapter, self._discovered(device, advertisement))
 
     def invalidate_adapter(self, adapter: str) -> None:
         """Drop BLEDevice objects tied to a vanished BlueZ controller."""
@@ -145,32 +156,30 @@ class BleakTransport:
         wanted = address.upper()
         key = (adapter, wanted)
         cached = self._advertisements.get(key)
-        if cached is not None and time.monotonic() - cached[0] <= max(15.0, timeout_s):
-            return cached[1]
+        if cached is not None and time.monotonic() - cached.observed_at <= max(15.0, timeout_s):
+            return cached.device
         if adapter in self._monitored_adapters:
             event = self._advertisement_events.setdefault(key, asyncio.Event())
-            event.clear()
-            cached = self._advertisements.get(key)
-            if cached is not None and time.monotonic() - cached[0] <= max(15.0, timeout_s):
-                return cached[1]
-            await asyncio.wait_for(event.wait(), timeout_s)
-            return self._advertisements[key][1]
-        found: DiscoveredDevice | None = None
-        event = asyncio.Event()
+            async with asyncio.timeout(timeout_s):
+                while True:
+                    event.clear()
+                    await event.wait()
+                    cached = self._advertisements.get(key)
+                    if cached is not None:
+                        return cached.device
+        found: asyncio.Future[DiscoveredDevice] = asyncio.get_running_loop().create_future()
 
         def detected(device: object, advertisement: object) -> None:
-            nonlocal found
             if str(device.address).upper() != wanted:  # type: ignore[attr-defined]
                 return
-            found = self._discovered(device, advertisement)
-            self._remember(adapter, found)
-            event.set()
+            discovered = self._discovered(device, advertisement)
+            self._remember(adapter, discovered)
+            if not found.done():
+                found.set_result(discovered)
 
         scanner = self._scanner_type(detection_callback=detected, adapter=adapter)
         async with scanner:
-            await asyncio.wait_for(event.wait(), timeout_s)
-        assert found is not None
-        return found
+            return await asyncio.wait_for(found, timeout_s)
 
     async def connect(self, device: DiscoveredDevice, adapter: str, timeout_s: float) -> BleConnection:
         # Passing the scanned BLEDevice avoids Bleak's implicit discovery path.
@@ -181,11 +190,7 @@ class BleakTransport:
                 client = self._client_type(device.device, adapter=adapter, timeout=timeout_s)
                 await asyncio.wait_for(client.connect(), timeout_s)
             except Exception as exc:
-                if getattr(exc, "dbus_error", None) in {
-                    "org.bluez.Error.NotReady",
-                    "org.freedesktop.DBus.Error.NameHasNoOwner",
-                    "org.freedesktop.DBus.Error.ServiceUnknown",
-                }:
+                if getattr(exc, "dbus_error", None) in ADAPTER_UNAVAILABLE_DBUS_ERRORS:
                     self.invalidate_adapter(adapter)
                 else:
                     # Losing a single Device1 object leaves the other cached peers valid.

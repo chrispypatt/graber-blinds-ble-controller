@@ -53,7 +53,8 @@ class AccountRoutes:
         )
 
     async def login_page(self, request: web.Request) -> web.Response:
-        session = self.auth.get_session(request.cookies.get(self.auth.cookie_name))
+        token = request.cookies.get(self.auth.cookie_name)
+        session = await asyncio.to_thread(self.auth.get_session, token) if token else None
         if session is not None and not session.setup_required:
             raise web.HTTPSeeOther("/")
         template = (ASSET_ROOT / "templates" / "auth.html").read_text(encoding="utf-8")
@@ -87,9 +88,8 @@ class AccountRoutes:
             self.password_checks.release()
         if result is None:
             return web.json_response({"error": "invalid username or password"}, status=401)
-        token, session = result
-        response = web.json_response(session_payload(session))
-        self.set_session_cookie(response, token)
+        response = web.json_response(session_payload(result.session))
+        self.set_session_cookie(response, result.token)
         return response
 
     async def auth_session(self, request: web.Request) -> web.Response:
@@ -121,7 +121,7 @@ class AccountRoutes:
         except asyncio.TimeoutError:
             return web.json_response({"error": "authentication is busy"}, status=503)
         try:
-            token, session = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self.auth.change_password, request["graber_session"],
                 current_password, new_password,
             )
@@ -129,8 +129,8 @@ class AccountRoutes:
             return web.json_response({"error": str(exc)}, status=400)
         finally:
             self.password_checks.release()
-        response = web.json_response(session_payload(session))
-        self.set_session_cookie(response, token)
+        response = web.json_response(session_payload(result.session))
+        self.set_session_cookie(response, result.token)
         return response
 
     async def configure_account(self, request: web.Request) -> web.Response:
@@ -149,15 +149,15 @@ class AccountRoutes:
         except asyncio.TimeoutError:
             return web.json_response({"error": "authentication is busy"}, status=503)
         try:
-            token, session = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self.auth.configure_owner, request["graber_session"], username, password
             )
         except AuthError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         finally:
             self.password_checks.release()
-        response = web.json_response(session_payload(session))
-        self.set_session_cookie(response, token)
+        response = web.json_response(session_payload(result.session))
+        self.set_session_cookie(response, result.token)
         return response
 
     def register(self, app: web.Application) -> None:

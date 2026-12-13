@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import AsyncIterator, Awaitable, Callable
 
 from ..config import AdapterConfig, BlindConfig
+from ..util.logging import LOG
+from .errors import AdapterUnavailable, BleErrorCategory, categorize_ble_error
 
 
-class AdapterUnavailable(RuntimeError):
-    pass
+class AdapterHealthStatus(StrEnum):
+    ONLINE = "online"
+    UNAVAILABLE = "unavailable"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -74,9 +78,9 @@ class AdapterManager:
         return {
             adapter_id: {
                 "status": (
-                    "unknown" if runtime.stats.last_resolution_error is not None
-                    else "online" if runtime.resolved is not None
-                    else "unavailable"
+                    AdapterHealthStatus.UNKNOWN if runtime.stats.last_resolution_error is not None
+                    else AdapterHealthStatus.ONLINE if runtime.resolved is not None
+                    else AdapterHealthStatus.UNAVAILABLE
                 ),
                 "connection_attempts": runtime.stats.connection_attempts,
                 "connection_successes": runtime.stats.connection_successes,
@@ -124,7 +128,7 @@ class AdapterManager:
         if expected_path and current.usb_path != expected_path and (
             previous is None or previous.usb_path != current.usb_path
         ):
-            logging.getLogger("graber").warning(
+            LOG.warning(
                 "adapter %s USB path changed from %s to %s",
                 runtime.config.id, expected_path, current.usb_path,
             )
@@ -207,26 +211,8 @@ class AdapterManager:
     def record_failure(self, runtime: AdapterRuntime, error: BaseException) -> None:
         runtime.stats.failures += 1
         runtime.stats.last_error = f"{type(error).__name__}: {error}"
-        if self._adapter_disappeared(error):
+        if categorize_ble_error(error) is BleErrorCategory.ADAPTER_UNAVAILABLE:
             self._mark_unavailable(runtime, runtime.stats.last_error)
-
-    @staticmethod
-    def _adapter_disappeared(error: BaseException) -> bool:
-        """Recognize controller-loss errors without blaming normal GATT failures."""
-        text = f"{type(error).__name__}: {error}".casefold()
-        markers = (
-            "adapter is not available",
-            "adapter not available",
-            "adapter not found",
-            "no such adapter",
-            "no default controller available",
-            "org.bluez.error.notready",
-            "org.freedesktop.dbus.error.unknownobject",
-            "controller is not available",
-            "controller unavailable",
-            "controller powered off",
-        )
-        return any(marker in text for marker in markers)
 
     @staticmethod
     def _mark_unavailable(

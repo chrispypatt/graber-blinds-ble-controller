@@ -8,9 +8,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
+from .bluez import BLUEZ_DEVICE_INTERFACE, BLUEZ_SERVICE, DBUS_PROPERTIES_INTERFACE
 
-BLUEZ_PROPERTY_INTERFACE = "org.freedesktop.DBus.Properties"
-BLUEZ_DEVICE_INTERFACE = "org.bluez.Device1"
 BLUEZ_OBSERVER_TIMEOUT_S = 0.2
 # Limit repeated D-Bus setup overhead when the diagnostic bus is unavailable.
 BLUEZ_OBSERVER_RETRY_S = 60.0
@@ -80,7 +79,7 @@ class BluezPhaseObserver:
         if (
             phases is not None
             and message.message_type.name == "SIGNAL"
-            and message.interface == BLUEZ_PROPERTY_INTERFACE
+            and message.interface == DBUS_PROPERTIES_INTERFACE
             and message.member == "PropertiesChanged"
             and message.signature == "sa{sv}as"
             and message.body[0] == BLUEZ_DEVICE_INTERFACE
@@ -105,8 +104,8 @@ class BluezPhaseObserver:
                     await bus.connect()
                     bus.add_message_handler(self._on_message)
                     rule = (
-                        "type='signal',sender='org.bluez',"
-                        f"interface='{BLUEZ_PROPERTY_INTERFACE}',member='PropertiesChanged',"
+                        f"type='signal',sender='{BLUEZ_SERVICE}',"
+                        f"interface='{DBUS_PROPERTIES_INTERFACE}',member='PropertiesChanged',"
                         f"arg0='{BLUEZ_DEVICE_INTERFACE}'"
                     )
                     reply = await bus.call(Message(
