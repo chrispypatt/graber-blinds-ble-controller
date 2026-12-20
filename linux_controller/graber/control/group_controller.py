@@ -5,14 +5,19 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from typing import AsyncIterator, Callable, Iterator, Mapping
 
 from .commands import BlindCommand, CommandIntent, CommandProgress, CommandResult, Outcome, PositionState, TargetKind
 from graber.config import GroupConfig, GroupMode, PartialFailurePolicy
 from graber.control.dispatcher import BlindDispatcher
 from graber.diagnostics.events import Telemetry, TelemetryEvent
 from graber.bluetooth.protocol import CommandKind, Rail, raw_to_open_percentage
+
+
+class BluetoothMaintenance(RuntimeError):
+    """The request was rejected before admission for Bluetooth recovery."""
 
 
 @dataclass
@@ -60,6 +65,9 @@ class Controller:
         self._result_listener: Callable[[str, dict[str, object]], None] | None = None
         self._adapter_health_provider = adapter_health_provider or (lambda: {})
         self._telemetry = telemetry or (lambda _event, _fields: None)
+        self._bluetooth_draining = False
+        self._bluetooth_exclusive = False
+        self._admitted_work = 0
         for dispatcher in self.dispatchers.values():
             setter = getattr(dispatcher, "set_lifecycle_listener", None)
             if setter is not None:
@@ -79,14 +87,60 @@ class Controller:
         if self._result_listener:
             self._result_listener(blind_id, dict(diagnostic))
 
-    async def refresh_status(self, target_id: str):
-        if target_id in self.dispatchers:
-            state = await self.dispatchers[target_id].blind.refresh_status()
-        elif target_id in self.groups:
-            raise ValueError("status refresh is available only for individual blinds")
-        else:
-            raise KeyError(f"unknown blind {target_id}")
+    @contextmanager
+    def _admit_bluetooth(self, *, is_stop: bool = False) -> Iterator[None]:
+        if self._bluetooth_exclusive or (self._bluetooth_draining and not is_stop):
+            raise BluetoothMaintenance("Bluetooth recovery in progress")
+        self._admitted_work += 1
+        try:
+            yield
+        finally:
+            self._admitted_work -= 1
+
+    def _bluetooth_idle(self) -> bool:
+        # A cancelled caller can leave a shielded dispatcher command running.
+        return not self._admitted_work and all(item.recovery_idle for item in self.dispatchers.values())
+
+    @asynccontextmanager
+    async def bluetooth_maintenance(self, *, drain_timeout_s: float = 5.0) -> AsyncIterator[bool]:
+        """Drain ongoing activity and then atomically suspend all normal BLE admission."""
+        if self._bluetooth_draining:
+            yield False
+            return
+        self._bluetooth_draining = True
+        try:
+            deadline = time.monotonic() + drain_timeout_s
+            while not self._bluetooth_idle():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield False
+                    return
+                await asyncio.sleep(min(0.05, remaining))
+            self._bluetooth_exclusive = True
+            yield True
+        finally:
+            self._bluetooth_exclusive = self._bluetooth_draining = False
+
+    async def close_idle_sessions(self) -> None:
+        if not self._bluetooth_exclusive:
+            raise RuntimeError("closing idle sessions requires exclusive Bluetooth maintenance")
+        await asyncio.gather(*(item.blind.close_idle_session() for item in self.dispatchers.values()))
+
+    async def probe_status(self, blind_id: str, adapter_id: str) -> dict[str, object]:
+        if not self._bluetooth_exclusive:
+            raise RuntimeError("a forced status probe requires exclusive Bluetooth maintenance")
+        state = await self.dispatchers[blind_id].blind.refresh_status(adapter_id=adapter_id)
         return _position_fields(state)
+
+    async def refresh_status(self, target_id: str) -> dict[str, object]:
+        with self._admit_bluetooth():
+            if target_id in self.dispatchers:
+                state = await self.dispatchers[target_id].blind.refresh_status()
+            elif target_id in self.groups:
+                raise ValueError("status refresh is available only for individual blinds")
+            else:
+                raise KeyError(f"unknown blind {target_id}")
+            return _position_fields(state)
 
     def _record_result(self, result: CommandResult) -> None:
         diagnostic = self._diagnostics[result.blind_id]
@@ -109,6 +163,13 @@ class Controller:
     async def submit_command(
         self, target_id: str, intent: CommandIntent, *, target_type: TargetKind,
         command_id: str | None = None, source: str = "internal",
+    ) -> CommandResult | GroupResult:
+        with self._admit_bluetooth(is_stop=intent.kind is CommandKind.STOP):
+            return await self._submit_command(target_id, intent, target_type, command_id, source)
+
+    async def _submit_command(
+        self, target_id: str, intent: CommandIntent, target_type: TargetKind,
+        command_id: str | None, source: str,
     ) -> CommandResult | GroupResult:
         if not isinstance(target_type, TargetKind):
             raise ValueError(f"invalid target type {target_type!r}")

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Mapping, Protocol
 
 from graber.control.commands import CommandIntent, CommandResult, TargetKind
+from graber.control.group_controller import BluetoothMaintenance
 from graber.integrations.cover_actions import parse_cover_action
 
 
@@ -219,6 +220,8 @@ def create_app(controller: WebController, settings: WebSettings | None = None) -
                 supplied_token=request.headers.get("X-Graber-Control-Token"),
             )
             return web.json_response(result, status=202)
+        except BluetoothMaintenance as exc:
+            return web.json_response({"error": str(exc)}, status=503)
         except json.JSONDecodeError:
             return web.json_response({"error": "invalid JSON"}, status=400)
         except WebRequestError as exc:

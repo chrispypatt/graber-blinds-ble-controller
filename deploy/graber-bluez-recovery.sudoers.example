@@ -1,0 +1,3 @@
+# Copy with mode 0440. Replace graber-controller with the local service account.
+# Validate the complete file with visudo before installing it in /etc/sudoers.d.
+graber-controller ALL=(root) NOPASSWD: /usr/bin/systemctl --system start graber-bluez-recovery.service

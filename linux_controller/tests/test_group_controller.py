@@ -5,7 +5,7 @@ import pytest
 from graber.control.commands import CommandIntent, CommandMetrics, CommandProgress, CommandResult, Outcome, PositionState, TargetKind
 from graber.config import GroupConfig, GroupMode, PartialFailurePolicy
 from graber.control.dispatcher import BlindDispatcher, GroupMemberAdmission
-from graber.control.group_controller import Controller, GroupResult
+from graber.control.group_controller import BluetoothMaintenance, Controller, GroupResult
 from graber.integrations.cover_actions import parse_cover_action
 from graber.bluetooth.protocol import CommandKind, Rail
 
@@ -56,6 +56,80 @@ class FakeDispatcher:
 
     async def close(self):
         pass
+
+
+def test_bluetooth_drain_keeps_stop_available_and_waits_for_shielded_work():
+    class HeldBlind(FakeBlind):
+        recovery_idle = True
+
+        def __init__(self):
+            super().__init__("a")
+            self.move_started = asyncio.Event()
+            self.stop_started = asyncio.Event()
+            self.allow_stop = asyncio.Event()
+            self.commands = []
+
+        async def execute(self, command):
+            self.commands.append(command.id)
+            if command.kind is CommandKind.STOP:
+                self.stop_started.set()
+                await self.allow_stop.wait()
+            else:
+                self.move_started.set()
+                await asyncio.Future()
+            return CommandResult(command.id, self.config.id, Outcome.COMPLETED)
+
+        async def close(self):
+            pass
+
+    async def scenario():
+        blind = HeldBlind()
+        controller = Controller({"a": BlindDispatcher(blind)}, ())
+        gate_entered = asyncio.Event()
+        finish_maintenance = asyncio.Event()
+
+        async def submit(action, command_id):
+            return await controller.submit_command("a", parse_cover_action(action),
+                                                   target_type=TargetKind.BLIND, command_id=command_id)
+
+        async def maintenance():
+            async with controller.bluetooth_maintenance(drain_timeout_s=1) as acquired:
+                assert acquired
+                gate_entered.set()
+                await finish_maintenance.wait()
+
+        try:
+            original = asyncio.create_task(submit("open", "original"))
+            await blind.move_started.wait()
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+            async with controller.bluetooth_maintenance(drain_timeout_s=0) as acquired:
+                assert not acquired
+
+            recovering = asyncio.create_task(maintenance())
+            await asyncio.sleep(0)
+            with pytest.raises(BluetoothMaintenance):
+                await submit("close", "blocked-movement")
+            with pytest.raises(BluetoothMaintenance):
+                await controller.refresh_status("a")
+            stop = asyncio.create_task(submit("stop", "allowed-stop"))
+            await blind.stop_started.wait()
+            assert not gate_entered.is_set()
+            blind.allow_stop.set()
+            assert (await stop).outcome is Outcome.COMPLETED
+
+            await gate_entered.wait()
+            with pytest.raises(BluetoothMaintenance):
+                await submit("stop", "blocked-stop")
+            finish_maintenance.set()
+            await recovering
+            assert (await controller.refresh_status("a"))["bottom"] == 31
+            assert blind.commands == ["original", "allowed-stop"]
+        finally:
+            await controller.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
 
 def test_best_effort_failure_does_not_block_other_blinds():

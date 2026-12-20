@@ -54,6 +54,7 @@ class BlindDispatcher:
         self._worker: asyncio.Task[None] | None = None
         self._state_lock = asyncio.Lock()
         self._generation = 0
+        self._worker_has_command = False
         self._active_item: _Queued | None = None
         self._active_task: asyncio.Task[CommandResult] | None = None
         self._pending_after_stop: _Queued | None = None
@@ -71,6 +72,14 @@ class BlindDispatcher:
     def start(self) -> None:
         if not self._worker:
             self._worker = asyncio.create_task(self._run(), name=f"blind-{self.blind.config.id}")
+
+    @property
+    def recovery_idle(self) -> bool:
+        return (
+            self._queue.empty() and not self._worker_has_command
+            and self._pending_after_stop is None and self._stop_in_progress is None
+            and self.blind.recovery_idle
+        )
 
     async def submit(self, command: BlindCommand) -> CommandResult:
         async with self._state_lock:
@@ -297,6 +306,7 @@ class BlindDispatcher:
             if item is None:
                 self._queue.task_done()
                 return
+            self._worker_has_command = True
             result: CommandResult | None = None
             try:
                 async with self._state_lock:
@@ -362,6 +372,7 @@ class BlindDispatcher:
                                 error=f"STOP was not confirmed: {result.error or result.outcome.value}",
                             ))
                 self._queue.task_done()
+                self._worker_has_command = False
 
     async def close(self) -> None:
         if self._worker:

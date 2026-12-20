@@ -29,6 +29,7 @@ from .feedback import CommandFeedback, PositionFeedback
 
 
 StateListener = Callable[[str, PositionState], None]
+MINIMUM_MOVEMENT_SETTLE_S = 90.0
 
 
 @dataclass
@@ -75,6 +76,7 @@ class BlindController:
             battery_history.restore(config.address, self.state)
         self._lock = asyncio.Lock()
         self._session: _Session | None = None
+        self._possible_movement_until = 0.0
         self._feedback = PositionFeedback(
             self.state, self.config, self._retry, self._state_listener, self._emit,
         )
@@ -186,6 +188,7 @@ class BlindController:
         finally:
             self._feedback.end_command()
         result.outcome = Outcome.COMPLETED
+        self._possible_movement_until = 0.0
         result.finished_at = time.time()
         session.last_used = time.monotonic()
         self._emit(
@@ -212,6 +215,10 @@ class BlindController:
             if step.effectful and progress.feedback is None:
                 # Feedback can arrive before the write acknowledgment.
                 progress.feedback = self._feedback.begin_command(command)
+            if step.effectful:
+                # The motor can receive a write even if its reply is lost or the task is cancelled.
+                settle_s = max(self._retry.feedback_timeout_s, MINIMUM_MOVEMENT_SETTLE_S)
+                self._possible_movement_until = sent_at + self._retry.gatt_timeout_s + settle_s
             await asyncio.wait_for(connection.write(step.characteristic, step.value), self._retry.gatt_timeout_s)
             # Record the no-replay boundary before telemetry, inter-write delays, or the next write.
             if step.effectful:
@@ -305,11 +312,26 @@ class BlindController:
                     await self._drop_session("prepare_failed")
             raise CommandFailure(f"preparation failed: {last_error}")
 
-    async def refresh_status(self) -> PositionState:
+    @property
+    def recovery_idle(self) -> bool:
+        return not self._lock.locked() and time.monotonic() >= self._possible_movement_until
+
+    async def close_idle_session(self) -> None:
+        async with self._lock:
+            await self._drop_session("bluetooth_maintenance")
+
+    async def refresh_status(self, *, adapter_id: str | None = None) -> PositionState:
         """Read current rails and battery through one bounded, non-movement session."""
         async with self._lock:
             await self._discard_stale_session()
+            if adapter_id is not None:
+                # A diagnostic probe needs a cold link on the selected radio.
+                await self._drop_session("status_probe")
             candidates = await self._session_candidates()
+            if adapter_id is not None:
+                candidates = [runtime for runtime in candidates if runtime.config.id == adapter_id]
+                if not candidates:
+                    raise CommandFailure(f"adapter {adapter_id} unavailable for a status probe")
             last_error: BaseException | None = None
             for runtime in candidates:
                 refresh_started = time.monotonic()

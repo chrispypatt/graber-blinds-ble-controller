@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
-from typing import Callable, Protocol
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import AsyncIterator, Callable, Protocol
 
 from .bluez_observer import BluezPhaseObserver
-from .errors import ADAPTER_UNAVAILABLE_DBUS_ERRORS
+from .errors import ADAPTER_UNAVAILABLE_DBUS_ERRORS, BleErrorCategory, categorize_ble_error
 
 
 Notification = Callable[[bytes], None]
@@ -28,6 +30,50 @@ class DiscoveredDevice:
 class _AdvertisementCacheEntry:
     observed_at: float
     device: DiscoveredDevice
+
+
+class ScannerPhase(StrEnum):
+    START = "start"
+    STOP = "stop"
+    BLOCKED = "blocked"
+
+
+@dataclass(frozen=True, slots=True)
+class ScannerHealthEvent:
+    adapter: str
+    phase: ScannerPhase
+    error: BaseException | None = None
+
+
+class ScannerQuarantined(RuntimeError):
+    """The previous scan may still belong to this D-Bus client."""
+
+    def __init__(self, adapter: str, error: BaseException) -> None:
+        super().__init__(f"BlueZ scan on {adapter} requires recovery after {type(error).__name__}: {error}")
+        self.dbus_error = getattr(error, "dbus_error", None)
+
+
+@dataclass(slots=True)
+class _ScanSession:
+    accepting_advertisements: bool = True
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    waiters: dict[str, set[asyncio.Future[None]]] = field(default_factory=dict)
+
+    def wake(self, address: str) -> None:
+        for waiter in self.waiters.get(address, ()):
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def wait(self, address: str) -> None:
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        waiters = self.waiters.setdefault(address, set())
+        waiters.add(future)
+        try:
+            await future
+        finally:
+            waiters.remove(future)
+            if not waiters:
+                self.waiters.pop(address)
 
 
 class BleConnection(Protocol):
@@ -80,15 +126,16 @@ class BleakConnection:
 class BleakTransport:
     """Linux Bleak implementation; imports Bleak only when instantiated."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, scanner_health: Callable[[ScannerHealthEvent], None] | None = None) -> None:
         try:
             from bleak import BleakClient, BleakScanner
         except ImportError as exc:  # pragma: no cover - deployment dependency
             raise RuntimeError("Bleak is required for live Bluetooth operation") from exc
         self._client_type, self._scanner_type = BleakClient, BleakScanner
         self._advertisements: dict[tuple[str, str], _AdvertisementCacheEntry] = {}
-        self._advertisement_events: dict[tuple[str, str], asyncio.Event] = {}
-        self._monitored_adapters: set[str] = set()
+        self._scans: dict[str, _ScanSession] = {}
+        self._quarantined: dict[str, BaseException] = {}
+        self._scanner_health = scanner_health or (lambda _event: None)
         self._phase_observer = BluezPhaseObserver()
 
     @staticmethod
@@ -104,9 +151,9 @@ class BleakTransport:
     def _remember(self, adapter: str, discovered: DiscoveredDevice) -> None:
         key = (adapter, discovered.address.upper())
         self._advertisements[key] = _AdvertisementCacheEntry(time.monotonic(), discovered)
-        event = self._advertisement_events.get(key)
-        if event is not None:
-            event.set()
+        scan = self._scans.get(adapter)
+        if scan is not None:
+            scan.wake(key[1])
 
     def remember_advertisement(self, adapter: str, device: object, advertisement: object) -> None:
         """Share an observation made by a scanner owned by a diagnostic trial."""
@@ -118,6 +165,91 @@ class BleakTransport:
         for key in stale:
             self._advertisements.pop(key, None)
 
+    def reset_discovery(self) -> None:
+        """Discard scan state after BlueZ owner turnover and scanner shutdown."""
+        if self._scans:
+            raise RuntimeError("cannot reset Bluetooth discovery while a scanner is running")
+        self._advertisements.clear()
+        self._quarantined.clear()
+
+    def discovery_blocked(self, adapter: str) -> BaseException | None:
+        return self._quarantined.get(adapter)
+
+    def _require_discovery_available(self, adapter: str) -> None:
+        error = self.discovery_blocked(adapter)
+        if error is not None:
+            self._scanner_health(ScannerHealthEvent(adapter, ScannerPhase.BLOCKED, error))
+            raise ScannerQuarantined(adapter, error) from error
+
+    def _scan_failed(self, adapter: str, phase: ScannerPhase, error: BaseException) -> None:
+        self.invalidate_adapter(adapter)
+        category = categorize_ble_error(error)
+        dbus_error = getattr(error, "dbus_error", None)
+        # UnknownObject here names an Adapter1 object, so a removed controller
+        # can reappear normally on the next scan after its path resolves again.
+        adapter_gone = (
+            category is BleErrorCategory.ADAPTER_UNAVAILABLE
+            or dbus_error == "org.freedesktop.DBus.Error.UnknownObject"
+        )
+        if not adapter_gone and (
+            phase is ScannerPhase.STOP
+            or category in (BleErrorCategory.TIMEOUT, BleErrorCategory.CANCELLED)
+        ):
+            # Bleak clears its stop handle before awaiting teardown. A timeout
+            # can leave discovery active for our BlueZ D-Bus client.
+            self._quarantined[adapter] = error
+        # StartDiscovery may return InProgress after a failed BlueZ management
+        # request. That reply alone does not prove a session was left behind.
+        self._scanner_health(ScannerHealthEvent(adapter, phase, error))
+
+    @asynccontextmanager
+    async def _scan(self, adapter: str, addresses: set[str] | None,
+                    callback: Callable[[DiscoveredDevice], None] | None = None) -> AsyncIterator[_ScanSession]:
+        session = _ScanSession()
+
+        def detected(device: object, advertisement: object) -> None:
+            if not session.accepting_advertisements:
+                return
+            address = str(device.address).upper()  # type: ignore[attr-defined]
+            matches = addresses is None or address in addresses
+            if matches or address in session.waiters:
+                discovered = self._discovered(device, advertisement)
+                self._remember(adapter, discovered)
+                if matches and callback is not None:
+                    callback(discovered)
+
+        scanner = self._scanner_type(detection_callback=detected, adapter=adapter)
+        self._scans[adapter] = session
+        started = failed = False
+        try:
+            try:
+                await asyncio.wait_for(scanner.start(), BLUEZ_CLEANUP_TIMEOUT_S)
+            except (Exception, asyncio.CancelledError) as error:
+                self._scan_failed(adapter, ScannerPhase.START, error)
+                raise
+            started = True
+            self._scanner_health(ScannerHealthEvent(adapter, ScannerPhase.START))
+            yield session
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            session.accepting_advertisements = False
+            try:
+                await asyncio.wait_for(scanner.stop(), BLUEZ_CLEANUP_TIMEOUT_S)
+            except (Exception, asyncio.CancelledError) as error:
+                self._scan_failed(adapter, ScannerPhase.STOP, error)
+                if not failed or isinstance(error, asyncio.CancelledError):
+                    raise
+            else:
+                if started:
+                    self._scanner_health(ScannerHealthEvent(adapter, ScannerPhase.STOP))
+            finally:
+                del self._scans[adapter]
+                session.finished.set()
+                for address in session.waiters:
+                    session.wake(address)
+
     async def monitor_advertisements(
         self, adapter: str, callback: Callable[[DiscoveredDevice], None], duration_s: float = 30.0,
         addresses: set[str] | None = None,
@@ -128,60 +260,48 @@ class BleakTransport:
         controller is recovered without restarting the Raspberry Pi. No GATT
         connection is opened by this path.
         """
+        while (scan := self._scans.get(adapter)) is not None:
+            await scan.finished.wait()
+        self._require_discovery_available(adapter)
         wanted = {address.upper() for address in addresses} if addresses is not None else None
-
-        def detected(device: object, advertisement: object) -> None:
-            discovered = self._discovered(device, advertisement)
-            if wanted is not None and discovered.address.upper() not in wanted:
-                return
-            self._remember(adapter, discovered)
-            callback(discovered)
-
-        scanner = self._scanner_type(detection_callback=detected, adapter=adapter)
-        self._monitored_adapters.add(adapter)
-        try:
-            await asyncio.wait_for(scanner.start(), BLUEZ_CLEANUP_TIMEOUT_S)
+        async with self._scan(adapter, wanted, callback):
             await asyncio.sleep(duration_s)
-        except Exception:
-            self.invalidate_adapter(adapter)
-            raise
-        finally:
-            self._monitored_adapters.discard(adapter)
-            try:
-                await asyncio.wait_for(scanner.stop(), BLUEZ_CLEANUP_TIMEOUT_S)
-            except Exception:
-                pass
+
+    def _cached(self, adapter: str, address: str, timeout_s: float) -> DiscoveredDevice | None:
+        entry = self._advertisements.get((adapter, address))
+        if entry is not None and time.monotonic() - entry.observed_at <= max(15.0, timeout_s):
+            return entry.device
+        return None
 
     async def discover(self, address: str, adapter: str, timeout_s: float) -> DiscoveredDevice:
         wanted = address.upper()
-        key = (adapter, wanted)
-        cached = self._advertisements.get(key)
-        if cached is not None and time.monotonic() - cached.observed_at <= max(15.0, timeout_s):
-            return cached.device
-        if adapter in self._monitored_adapters:
-            event = self._advertisement_events.setdefault(key, asyncio.Event())
-            async with asyncio.timeout(timeout_s):
-                while True:
-                    event.clear()
-                    await event.wait()
-                    cached = self._advertisements.get(key)
-                    if cached is not None:
-                        return cached.device
-        found: asyncio.Future[DiscoveredDevice] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while True:
+            self._require_discovery_available(adapter)
+            if (device := self._cached(adapter, wanted, timeout_s)) is not None:
+                return device
+            if loop.time() >= deadline:
+                raise TimeoutError(f"no advertisement on {adapter}")
+            scan = self._scans.get(adapter)
+            if scan is None:
+                first: asyncio.Future[DiscoveredDevice] = loop.create_future()
 
-        def detected(device: object, advertisement: object) -> None:
-            if str(device.address).upper() != wanted:  # type: ignore[attr-defined]
-                return
-            discovered = self._discovered(device, advertisement)
-            self._remember(adapter, discovered)
-            if not found.done():
-                found.set_result(discovered)
+                def found(device: DiscoveredDevice) -> None:
+                    if not first.done():
+                        first.set_result(device)
 
-        scanner = self._scanner_type(detection_callback=detected, adapter=adapter)
-        async with scanner:
-            return await asyncio.wait_for(found, timeout_s)
+                async with self._scan(adapter, {wanted}, found):
+                    async with asyncio.timeout_at(deadline):
+                        return await first
+            async with asyncio.timeout_at(deadline):
+                if scan.accepting_advertisements:
+                    await scan.wait(wanted)
+                else:
+                    await scan.finished.wait()
 
     async def connect(self, device: DiscoveredDevice, adapter: str, timeout_s: float) -> BleConnection:
+        self._require_discovery_available(adapter)
         # Passing the scanned BLEDevice avoids Bleak's implicit discovery path.
         details = getattr(device.device, "details", None)
         path = details.get("path") if isinstance(details, dict) else None

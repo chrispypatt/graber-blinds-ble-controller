@@ -5,7 +5,7 @@ import pytest
 
 import graber.bluetooth.ble_transport as ble_transport
 from graber.bluetooth.adapter_manager import AdapterUnavailable
-from graber.bluetooth.ble_transport import BleakConnection, BleakTransport
+from graber.bluetooth.ble_transport import BleakConnection, BleakTransport, ScannerPhase, ScannerQuarantined
 from graber.bluetooth.bluez_observer import BluezConnectPhases, BluezPhaseObserver
 from graber.bluetooth.errors import BleErrorCategory, categorize_ble_error
 
@@ -49,14 +49,10 @@ class FakeScanner:
         self.callback(device or FakeDevice(), advertisement or FakeAdvertisement())
 
 
-def make_transport():
-    transport = object.__new__(BleakTransport)
-    transport._phase_observer = BluezPhaseObserver()
+def make_transport(*, scanner_health=None):
+    transport = BleakTransport(scanner_health=scanner_health)
     transport._client_type = object
     transport._scanner_type = FakeScanner
-    transport._advertisements = {}
-    transport._advertisement_events = {}
-    transport._monitored_adapters = set()
     FakeScanner.instances.clear()
     return transport
 
@@ -132,6 +128,178 @@ def test_discover_without_monitor_returns_first_matching_advertisement():
         scanner.emit(FakeDevice())
         assert (await discovery).device is matching
         assert scanner.stopped
+
+    asyncio.run(scenario())
+
+
+def test_discover_during_monitor_teardown_waits_for_ownership():
+    async def scenario():
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+
+        class SlowStopScanner(FakeScanner):
+            async def stop(self):
+                stop_entered.set()
+                await release_stop.wait()
+                await super().stop()
+
+        transport = make_transport()
+        transport._scanner_type = SlowStopScanner
+        monitor = asyncio.create_task(transport.monitor_advertisements("hci9", lambda _device: None, 0))
+        await stop_entered.wait()
+        discovery = asyncio.create_task(transport.discover(FakeDevice().address, "hci9", 0.2))
+        await asyncio.sleep(0)
+        assert len(FakeScanner.instances) == 1
+        assert not discovery.done()
+        # A stale notification during teardown is ignored.
+        FakeScanner.instances[0].emit()
+        release_stop.set()
+        await monitor
+        assert len(FakeScanner.instances) == 2
+        assert not discovery.done()
+        FakeScanner.instances[1].emit()
+        assert (await discovery).address == FakeDevice().address
+
+    asyncio.run(scenario())
+
+
+def test_monitor_during_standalone_discovery_waits_for_ownership():
+    async def scenario():
+        observed = []
+        transport = make_transport()
+        discovery = asyncio.create_task(transport.discover(FakeDevice().address, "hci9", 0.2))
+        await asyncio.sleep(0)
+        monitor = asyncio.create_task(transport.monitor_advertisements("hci9", observed.append, 30))
+        await asyncio.sleep(0)
+        assert len(FakeScanner.instances) == 1
+        FakeScanner.instances[0].emit()
+        await discovery
+        assert FakeScanner.instances[0].stopped
+        assert len(FakeScanner.instances) == 2
+        device = FakeDevice()
+        FakeScanner.instances[1].emit(device)
+        assert [value.device for value in observed] == [device]
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+
+    asyncio.run(scenario())
+
+
+def test_transient_start_in_progress_wakes_discovery_and_allows_retry():
+    async def scenario():
+        events = []
+        fail_start = asyncio.Event()
+        error = RuntimeError("BlueZ scanner already in progress")
+        error.dbus_error = "org.bluez.Error.InProgress"
+
+        class BusyScanner(FakeScanner):
+            async def start(self):
+                if self is FakeScanner.instances[0]:
+                    await fail_start.wait()
+                    raise error
+                await super().start()
+
+        transport = make_transport(scanner_health=events.append)
+        transport._scanner_type = BusyScanner
+        monitor = asyncio.create_task(transport.monitor_advertisements("hci9", lambda _device: None, 30))
+        await asyncio.sleep(0)
+        discovery = asyncio.create_task(transport.discover(FakeDevice().address, "hci9", 0.2))
+        await asyncio.sleep(0)
+        fail_start.set()
+        with pytest.raises(RuntimeError, match="already in progress"):
+            await monitor
+        assert transport.discovery_blocked("hci9") is None
+        assert len(FakeScanner.instances) == 2
+        assert not discovery.done()
+        FakeScanner.instances[1].emit()
+        assert (await discovery).address == FakeDevice().address
+        assert [(event.adapter, event.phase, event.error) for event in events] == [
+            ("hci9", ScannerPhase.START, error),
+            ("hci9", ScannerPhase.START, None),
+            ("hci9", ScannerPhase.STOP, None),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_missing_advertisement_does_not_report_a_failed_scan():
+    async def scenario():
+        events = []
+        transport = make_transport(scanner_health=events.append)
+        with pytest.raises(TimeoutError):
+            await transport.discover(FakeDevice().address, "hci9", 0.01)
+        assert [(event.phase, event.error) for event in events] == [
+            (ScannerPhase.START, None), (ScannerPhase.STOP, None),
+        ]
+        assert transport.discovery_blocked("hci9") is None
+
+    asyncio.run(scenario())
+
+
+def test_adapter_removed_during_stop_is_not_quarantined():
+    class UnpluggedScanner(FakeScanner):
+        async def stop(self):
+            error = RuntimeError("adapter path removed")
+            error.dbus_error = "org.freedesktop.DBus.Error.UnknownObject"
+            raise error
+
+    async def scenario():
+        transport = make_transport()
+        transport._scanner_type = UnpluggedScanner
+        with pytest.raises(RuntimeError, match="removed"):
+            await transport.monitor_advertisements("hci9", lambda _device: None, 0)
+        assert transport.discovery_blocked("hci9") is None
+        transport._scanner_type = FakeScanner
+        await transport.monitor_advertisements("hci9", lambda _device: None, 0)
+        assert FakeScanner.instances[-1].stopped
+
+    asyncio.run(scenario())
+
+
+def test_timed_out_stop_quarantines_radio_until_bluez_discovery_is_reset(monkeypatch):
+    monkeypatch.setattr(ble_transport, "BLUEZ_CLEANUP_TIMEOUT_S", 0.01)
+
+    class HangingStopScanner(FakeScanner):
+        async def stop(self):
+            await asyncio.Event().wait()
+
+    async def scenario():
+        events = []
+        transport = make_transport(scanner_health=events.append)
+        transport._scanner_type = HangingStopScanner
+        monitor = asyncio.create_task(transport.monitor_advertisements("hci9", lambda _device: None, 0))
+        await asyncio.sleep(0)
+        cached = FakeDevice()
+        FakeScanner.instances[0].emit(cached)
+        assert await transport.discover(cached.address, "hci9", 0.2)
+        with pytest.raises(RuntimeError, match="scanner is running"):
+            transport.reset_discovery()
+        with pytest.raises(TimeoutError):
+            await monitor
+        error = transport.discovery_blocked("hci9")
+        assert isinstance(error, TimeoutError)
+        assert not transport._advertisements
+        with pytest.raises(ScannerQuarantined):
+            await transport.monitor_advertisements("hci9", lambda _device: None, 0)
+        with pytest.raises(ScannerQuarantined):
+            await transport.discover(cached.address, "hci9", 0.2)
+        assert len(FakeScanner.instances) == 1
+        assert [(event.phase, event.error) for event in events] == [
+            (ScannerPhase.START, None), (ScannerPhase.STOP, error),
+            (ScannerPhase.BLOCKED, error), (ScannerPhase.BLOCKED, error),
+        ]
+
+        transport.reset_discovery()
+        assert transport.discovery_blocked("hci9") is None
+        transport._scanner_type = FakeScanner
+        discovery = asyncio.create_task(transport.discover(cached.address, "hci9", 0.2))
+        await asyncio.sleep(0)
+        FakeScanner.instances[0].emit(cached)
+        assert not discovery.done()
+        fresh = FakeDevice(cached.address)
+        FakeScanner.instances[1].emit(fresh)
+        assert (await discovery).device is fresh
 
     asyncio.run(scenario())
 
@@ -254,7 +422,8 @@ def test_monitor_failure_discards_cached_devices():
         else:
             raise AssertionError("monitor should fail")
         assert transport._advertisements == {}
-        assert "hci9" not in transport._monitored_adapters
+        assert "hci9" not in transport._scans
+        assert transport.discovery_blocked("hci9") is None
 
     asyncio.run(scenario())
 
@@ -289,7 +458,8 @@ def test_bluez_cleanup_operations_are_bounded(monkeypatch):
             pass
         else:
             raise AssertionError("scanner startup should time out")
-        assert "hci9" not in transport._monitored_adapters
+        assert "hci9" not in transport._scans
+        assert isinstance(transport.discovery_blocked("hci9"), TimeoutError)
 
     asyncio.run(scenario())
 

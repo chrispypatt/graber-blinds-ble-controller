@@ -27,6 +27,7 @@ class TelemetryEvent(StrEnum):
     CROSSOVER_RESULT = "crossover_result"
     DISCONNECT_CLEANUP_FAILED = "disconnect_cleanup_failed"
     DISCONNECTED = "disconnected"
+    DISCOVERY_RECOVERY = "discovery_recovery"
     DISPATCHER_COMMAND_COMPLETED = "dispatcher_command_completed"
     DISPATCHER_COMMAND_CONFLICT = "dispatcher_command_conflict"
     DISPATCHER_COMMAND_DUPLICATE = "dispatcher_command_duplicate"
@@ -52,6 +53,7 @@ class TelemetryEvent(StrEnum):
     SCAN_ABORTED = "scan_aborted"
     SCAN_TRIAL_END = "scan_trial_end"
     SCAN_TRIAL_START = "scan_trial_start"
+    SCANNER_FAILURE = "scanner_failure"
     STATUS_REFRESH_FAILED = "status_refresh_failed"
     STATUS_REFRESHED = "status_refreshed"
 
