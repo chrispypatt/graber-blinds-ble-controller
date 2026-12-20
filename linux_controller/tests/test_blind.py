@@ -9,7 +9,7 @@ from graber.bluetooth.adapter_manager import AdapterManager, ResolvedAdapter
 from graber.bluetooth.ble_transport import DiscoveredDevice
 from graber.control.battery import BatteryHistory
 from graber.control.blind import BlindController
-from graber.control.commands import BlindCommand, Outcome, TargetKind
+from graber.control.commands import BlindCommand, CommandFailure, Outcome, TargetKind
 from graber.config import AdapterConfig, BlindConfig, RetryConfig
 from graber.control.dispatcher import BlindDispatcher
 from graber.control.group_controller import Controller
@@ -106,6 +106,7 @@ def test_connect_subscribe_auth_then_verified_command():
         ]
         assert BOTTOM_POSITION_CHARACTERISTIC in connection.notifications
         assert result.adapter_id == "external"
+        assert blind.recovery_idle
         await blind.close()
     asyncio.run(scenario())
 
@@ -633,6 +634,7 @@ def test_favorite_requires_observed_movement_not_only_fresh_reads():
         result = await blind.execute(BlindCommand("favorite", CommandKind.FAVORITE))
         assert result.outcome is Outcome.COMPLETION_UNCONFIRMED
         assert not result.metrics.movement_observed
+        assert not blind.recovery_idle
         await blind.close()
     asyncio.run(scenario())
 
@@ -721,6 +723,56 @@ def test_refresh_status_reads_rails_and_battery_without_movement_write():
         ready = [fields for event, fields in events if event == "connection_ready"]
         assert ready[0]["operation"] == "status_refresh"
         await blind.close()
+    asyncio.run(scenario())
+
+
+def test_forced_status_probe_is_cold_on_the_selected_radio_without_fallback():
+    class RoutedTransport(FakeTransport):
+        def __init__(self):
+            reads = {BOTTOM_POSITION_CHARACTERISTIC: b"\x1f", TOP_POSITION_CHARACTERISTIC: b"\x47"}
+            self.links = {radio: FakeConnection(reads.copy()) for radio in ("hci8", "hci9")}
+            self.routes = []
+            self.failed_radio = None
+
+        async def connect(self, device, adapter, timeout_s):
+            self.routes.append(adapter)
+            if adapter == self.failed_radio:
+                raise RuntimeError("simulated connection failure")
+            return self.links[adapter]
+
+    async def scenario():
+        preferred = AdapterConfig("preferred", "AA:BB:CC:DD:EE:08")
+        fallback = AdapterConfig("fallback", "AA:BB:CC:DD:EE:09")
+
+        async def resolve(_):
+            return [ResolvedAdapter("preferred", preferred.controller_address, "hci8", "1-1.1"),
+                    ResolvedAdapter("fallback", fallback.controller_address, "hci9", "1-1.2")]
+
+        manager = AdapterManager((preferred, fallback), resolve)
+        config = BlindConfig("blind", "Blind", "11:22:33:44:55:66", True, "0123456",
+                             "preferred", ("fallback",))
+        transport = RoutedTransport()
+        blind = BlindController(config, manager, transport, RetryConfig())
+        controller = Controller({"blind": BlindDispatcher(blind)}, ())
+        try:
+            await blind.prepare()
+            assert transport.links["hci8"].connected
+            async with controller.bluetooth_maintenance() as acquired:
+                assert acquired
+                position = await controller.probe_status("blind", "fallback")
+                assert (position["bottom"], position["top"]) == (31, 29)
+                assert transport.routes == ["hci8", "hci9"]
+                assert all(not link.connected for link in transport.links.values())
+                assert all(link.writes == [(AUTH_CHARACTERISTIC, b"0123456")]
+                           for link in transport.links.values())
+
+                transport.failed_radio = "hci9"
+                with pytest.raises(CommandFailure, match="simulated connection failure"):
+                    await controller.probe_status("blind", "fallback")
+                assert transport.routes == ["hci8", "hci9", "hci9"]
+        finally:
+            await controller.close()
+
     asyncio.run(scenario())
 
 

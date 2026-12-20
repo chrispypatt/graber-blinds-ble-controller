@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from graber.bluetooth.protocol import CommandKind, Rail
 from graber.control.commands import CommandIntent, TargetKind
+from graber.control.group_controller import BluetoothMaintenance
 
 from .cover_actions import parse_cover_action, rail_target
 
@@ -474,10 +475,14 @@ class MqttBridge:
             intent = self._command_intent(route, text)
             if intent is None:
                 return False
-        await self.controller.submit_command(
-            route.target_id, intent, command_id=command_id or uuid.uuid4().hex,
-            source="mqtt", target_type=route.target_type,
-        )
+        try:
+            await self.controller.submit_command(
+                route.target_id, intent, command_id=command_id or uuid.uuid4().hex,
+                source="mqtt", target_type=route.target_type,
+            )
+        except BluetoothMaintenance:
+            LOG.info("declined MQTT command for %s during Bluetooth recovery", route.target_id)
+            return False
         return True
 
     def _command_intent(self, route: CoverRoute, text: str) -> CommandIntent | None:

@@ -74,6 +74,12 @@ class AdapterManager:
     def stats(self) -> dict[str, AdapterStats]:
         return {key: value.stats for key, value in self._runtime.items()}
 
+    def resolved_devices(self) -> dict[str, str]:
+        return {
+            key: runtime.resolved.device for key, runtime in self._runtime.items()
+            if runtime.resolved is not None and runtime.stats.last_resolution_error is None
+        }
+
     def health(self) -> dict[str, dict[str, object]]:
         return {
             adapter_id: {

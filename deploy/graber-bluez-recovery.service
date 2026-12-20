@@ -1,0 +1,15 @@
+[Unit]
+Description=Recover Graber Bluetooth discovery
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/graber-bluez-recovery.py
+TimeoutStartSec=45s
+RuntimeDirectory=graber-bluez-recovery
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
